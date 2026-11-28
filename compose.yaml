@@ -11,9 +11,17 @@ services:
     # upgrade control.
     image: ghcr.io/limanalhassan/devops-labs-api:${DEVOPS_LABS_VERSION:-0}
     ports:
+      # Published on this computer only (127.0.0.1), never on the network. The installer writes the
+      # port to .env (80 when it works, else 8224 or the next free one); 8090 is only the fallback
+      # for an older .env without a port.
       - "127.0.0.1:${DEVOPS_LABS_PORT:-8090}:8080"
     environment:
       - DEVOPS_LABS_LICENSE_KEY=${DEVOPS_LABS_LICENSE_KEY}
+      # The friendly name the installer opens (the hosts-file name when it was added, else
+      # opsbench.localhost). The app answers only to this name, opsbench.localhost, localhost and
+      # 127.0.0.1, plus any comma-separated names in DEVOPS_LABS_ALLOWED_HOSTS.
+      - DEVOPS_LABS_PUBLIC_HOST=${DEVOPS_LABS_PUBLIC_HOST:-opsbench.localhost}
+      - DEVOPS_LABS_ALLOWED_HOSTS=${DEVOPS_LABS_ALLOWED_HOSTS:-}
     volumes:
       # The API creates and removes lab containers through your Docker engine.
       - /var/run/docker.sock:/var/run/docker.sock

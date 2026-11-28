@@ -1,6 +1,107 @@
-# Installing DevOps Labs (manual walkthrough)
+# Installing OpsBench
 
-For most people the one-liner in [README.md](README.md) is enough. This file is for folks who want to see every step before running anything.
+For most people the one-liner in [README.md](README.md) (or the plain-words [QUICKSTART.md](QUICKSTART.md))
+is all there is: run the installer once, then **open OpsBench from your applications**. The first three
+sections below explain what the installer sets up. Everything from "Advanced: manual install" on is for
+people who want to do each step by hand.
+
+## Opening OpsBench, restarts and stopping
+
+The installer adds two apps:
+
+| | Mac | Windows | Linux |
+|---|---|---|---|
+| **OpsBench** | `~/Applications/OpsBench.app` (Launchpad, Spotlight) | Start menu and Desktop | applications menu |
+| **Stop OpsBench** | `~/Applications/Stop OpsBench.app` | Start menu | applications menu |
+
+Opening **OpsBench** starts Docker Desktop or Rancher Desktop if it is not running (with an "OpsBench is
+starting" message), starts the OpsBench container, waits until it answers and opens your browser. Every
+wait has a time limit; if something fails you get a message in plain words with support@opsbench.fun and
+the place of its log, `launcher.log` in the OpsBench folder.
+
+**After a restart:** the installer turns on "start at login" for your container runtime where that can be
+done safely, and tells you what it did:
+
+- Rancher Desktop: its own setting (`rdctl set --application.auto-start=true`), turned off again by the
+  uninstaller if the installer turned it on.
+- Docker Desktop on Mac and Windows: its settings file is only read, never changed. If start at login is
+  off, the installer adds its own login item that opens Docker Desktop (Mac: a LaunchAgent named
+  `fun.opsbench.runtime-at-login`; Windows: a shortcut named `OpsBench runtime` in your Startup folder).
+- Docker Desktop on Linux: `systemctl --user enable docker-desktop`. Docker Engine on Linux usually starts
+  with the computer already; turning that on needs administrator rights, so the installer only says so.
+
+The OpsBench container restarts with the runtime by itself. After **Stop OpsBench** it stays stopped until
+you open OpsBench again.
+
+## The address: friendly name and port
+
+OpsBench is published on this computer only (`127.0.0.1`), never on your network.
+
+- **Name.** The installer offers to add one line to the hosts file (`/etc/hosts`, or
+  `C:\Windows\System32\drivers\etc\hosts`), ending in `# OpsBench`, so a short friendly name works in
+  every browser, offline. It needs your password once (Windows: one "allow changes" prompt). Skipped,
+  refused or not possible, OpsBench uses `http://opsbench.localhost` instead (and plain
+  `http://localhost` when your Mac's default browser is Safari or another WebKit browser, which do not
+  open `.localhost` names), with the port after it when the port is not 80. The installer prints which
+  address it chose and why.
+- **Port.** A new install tries port 80 first, so the address needs no port number. If something else
+  uses port 80, or your container runtime does not allow it, it uses 8224, or the next free port after
+  it. It never stops or changes whatever already uses port 80. An existing install keeps the port in its
+  `.env` (for example 8090).
+- Always type the address with `http://` in front (for example `http://opsbench.localhost:8224`). The
+  friendly name does not end in a known internet ending, so without `http://` a browser may search for
+  it instead. The OpsBench app always opens the right address.
+
+## Removing OpsBench
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/limanalhassan/devops-labs-config/main/install.sh | bash -s -- --uninstall
+```
+
+```powershell
+$env:DEVOPS_LABS_UNINSTALL = '1'; [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; irm https://raw.githubusercontent.com/limanalhassan/devops-labs-config/main/install.ps1 | iex
+```
+
+It stops OpsBench, removes the OpsBench apps or shortcuts, the `# OpsBench` hosts line and the start at
+login it turned on (only what it turned on), and asks before deleting your progress. Docker Desktop or
+Rancher Desktop stays installed.
+
+## Already have an older version?
+
+Run the installer again, the same way as the first time. When it finds an older OpsBench (even one
+whose folder is gone), it asks what you want:
+
+1. **Upgrade and keep everything.** Press Enter for this one. The new version goes over the old one,
+   in the same folder, and nothing is lost.
+2. **Clean up and install fresh, keeping your progress.** It removes the old OpsBench app, its old
+   shortcuts and the files it put in the old folder, then installs fresh into `~/opsbench`
+   (`%USERPROFILE%\opsbench` on Windows). Your progress and licence stay.
+3. **Remove everything and start over.** The same as 2, and it also deletes your progress. It asks
+   you to type `DELETE` first.
+
+Before 2 or 3 removes anything, the installer saves a copy of your progress in the `backups` folder
+inside the new OpsBench folder, and tells you where. If that copy cannot be made, it stops and
+changes nothing. Your progress is kept inside Docker (in a storage area named `devops-labs_data`), not
+in the folder, which is why it survives a clean install. If your old licence key no longer works,
+OpsBench asks for a new one when it opens: paste it and press **Activate**. With no one at the
+keyboard (an unattended install), the installer always takes 1.
+
+The installer finds the old app through Docker's own labels (the Docker project `devops-labs`), so it
+works whatever folder the old install was made from. A clean-up only ever touches OpsBench's own
+things: the app container, the lab containers that this OpsBench started (they carry its own id, so
+the labs of a second OpsBench on the same computer stay), older copies of the images the new version
+uses (only the `ghcr.io/limanalhassan/devops-labs-*` names listed in the new `compose.yaml`, never by
+force, so an image in use stays), the OpsBench apps or shortcuts and login item, and the files an
+OpsBench installer put in the old folder. If the old folder holds anything else, the folder and those
+other files stay. Your other containers, images and volumes are never touched. The old port is kept
+when the old app showed one. If the saved pull token has expired, the installer asks for the newest
+one. The copy of your progress is a `.tgz` file only you can read; the section
+[Putting a saved copy of your progress back](#putting-a-saved-copy-of-your-progress-back-advanced)
+shows how to use it, or email support@opsbench.fun and we will help.
+
+# Advanced: manual install
+
+The rest of this file does by hand what the installer does. You do not need it if you used the installer.
 
 ## Prerequisites
 
@@ -10,6 +111,10 @@ For most people the one-liner in [README.md](README.md) is enough. This file is 
   docker --version
   docker compose version
   ```
+- The **Docker** and **Kubernetes** labs give each learner their own Docker engine or one-node
+  Kubernetes cluster, which runs as a **privileged** container inside that lab. It is separate from
+  your own Docker and clusters: it cannot see your containers, images or kubeconfig, and it is removed
+  when the lab ends. The lesson page says when a lab runs privileged containers.
 
 ## What you've been emailed
 
@@ -33,14 +138,14 @@ When prompted for a password, paste the **pull token** (`github_pat_...`). Expec
 Login Succeeded
 ```
 
-If you get `denied`: your token is wrong, expired, or doesn't have `read:packages`. Email @limanalhassan to double-check.
+If you get `denied`: your token is wrong, expired, or doesn't have `read:packages`. Email support@opsbench.fun to double-check.
 
 ## Step 2: get the stack definition
 
 Create an install folder and drop in the two files:
 
 ```bash
-mkdir -p ~/devops-labs && cd ~/devops-labs
+mkdir -p ~/opsbench && cd ~/opsbench
 curl -fsSL https://raw.githubusercontent.com/limanalhassan/devops-labs-config/main/compose.yaml  -o compose.yaml
 curl -fsSL https://raw.githubusercontent.com/limanalhassan/devops-labs-config/main/.env.example  -o .env.example
 ```
@@ -61,7 +166,9 @@ DEVOPS_LABS_PORT=8090
 Two notes:
 
 - **One line**, no quotes around the key, no line breaks in the middle. If your email client wrapped the key across two lines, un-wrap it.
-- Change `DEVOPS_LABS_PORT=8090` if 8090 is already in use on your machine.
+- The `DEVOPS_LABS_PORT` line is yours to add (the installer picks a port by itself; by hand you
+  choose one). Use another number if 8090 is already in use on your machine. OpsBench is published on
+  this computer only (`127.0.0.1`), whatever the port.
 
 Lock the file so other users on this machine can't read it:
 
@@ -80,10 +187,17 @@ docker compose ps
 The first pull downloads about 500 MB. When `ps` shows the api container as `Up`, open your browser at:
 
 ```
-http://localhost:8090
+http://opsbench.localhost:8090
 ```
 
-(or whatever port you set).
+(or whatever port you set; with port 80, leave the port out). `http://localhost:8090` opens the same app.
+Names ending in `.localhost` reach your own computer by themselves, with no network and no setup, in
+Chrome, Edge and Firefox. Safari does not open `.localhost` names: in Safari use `http://localhost:8090`
+(the installer and the OpsBench app open that address for you when Safari is your default browser).
+
+**A licence key that arrives later** (a renewal, or another track): open the licence dialog in the app
+(the licence button at the bottom of the sidebar), paste the key and press **Activate**. No file editing
+and no restart. A key pasted in the app is used instead of the one in `.env`.
 
 ## Step 5: confirm the license took effect
 
@@ -108,7 +222,9 @@ If `kind` is something other than `licensed`, see Troubleshooting below.
 
 ## Updating
 
-A new PAT lands in your inbox roughly every 90 days. When it does, replace your Docker login:
+The easy way: run the installer again. It keeps your key, port and progress.
+
+A new PAT lands in your inbox roughly every 90 days. When it does, replace your Docker login by hand:
 
 ```bash
 docker login ghcr.io -u limanalhassan
@@ -129,7 +245,10 @@ DEVOPS_LABS_VERSION=0.1.3
 
 Then `docker compose up -d`. You'll stay on `0.1.3` until you change the pin.
 
-## Stopping and resuming
+## Stopping and resuming (advanced)
+
+**Stop OpsBench** and **OpsBench** in your applications do this for you. By hand, in the OpsBench folder
+(`~/opsbench`, or `~/devops-labs` for an older install):
 
 ```bash
 docker compose stop     # pauses, keeps your data
@@ -138,21 +257,111 @@ docker compose down     # removes containers, keeps data in volumes
 docker compose down -v  # wipes everything, including your lab progress
 ```
 
+## Putting a saved copy of your progress back (advanced)
+
+A clean reinstall (choice 2 or 3 above) saves a copy of your progress first, in the `backups` folder
+inside the OpsBench folder, named `opsbench-data-<date>.tgz`. You only need this section if you want
+that copy back, for example after choice 3. Putting it back replaces the progress OpsBench has now
+with the progress in the copy, so read all the steps first. If you are unsure, email
+support@opsbench.fun.
+
+Mac and Linux, in the OpsBench folder (replace the file name with yours):
+
+```bash
+cd ~/opsbench
+tar -tzf backups/opsbench-data-<date>.tgz    # the copy can be read: it lists progress.db and more
+docker compose stop                          # stop OpsBench first
+
+# 1. Empty what OpsBench has now. This deletes the current progress.
+docker run --rm --pull never --network none --user 0:0 \
+  -v devops-labs_data:/data \
+  --entrypoint find ghcr.io/limanalhassan/devops-labs-api:0 /data -mindepth 1 -delete
+
+# 2. Put the copy back.
+docker run --rm --pull never --network none --user 0:0 \
+  -v devops-labs_data:/data -v "$PWD/backups:/backup:ro" \
+  --entrypoint tar ghcr.io/limanalhassan/devops-labs-api:0 -xzf /backup/opsbench-data-<date>.tgz -C /data
+
+docker compose up -d                         # start OpsBench again
+```
+
+Windows (PowerShell), in `%USERPROFILE%\opsbench`: the same commands, each on one line, with
+`"${PWD}\backups:/backup:ro"` in place of `"$PWD/backups:/backup:ro"`.
+
+Both `docker run` lines use the OpsBench image already on your computer (`--pull never`), with no
+network, and touch nothing but OpsBench's own storage area `devops-labs_data` and, read-only, the
+`backups` folder. If you pinned a version, use that tag instead of `:0`. If step 2 fails, run it
+again; your copy in `backups` is never changed.
+
 ## Troubleshooting
 
-### `kind: trial` — license key was not read
+### The installer stopped
 
-- Your `.env` is not in `~/devops-labs/` (where `compose.yaml` lives).
-- The key is pasted with hidden line breaks (common from email). Open the key in a plain text editor and confirm it's one line.
+It says why in plain words and names a log file of the run: `install.log` in the install folder
+(`~/opsbench`, `%USERPROFILE%\opsbench` on Windows), or `opsbench-install-<date>.log` in the temporary
+folder (`%TEMP%` on Windows) when it stopped before that folder was made. Email that file to
+support@opsbench.fun; it holds the installer's messages only, never the licence key or the pull token.
+On Windows the window stays open until you press Enter. "Your download token was refused" means the
+pull token is wrong, cut short or expired (they are replaced every 90 days): paste the newest one
+from your email when the installer asks, or put it in `.env` as `GHCR_TOKEN=`.
+
+### OpsBench says Docker Desktop or Rancher Desktop did not start
+
+Open Docker Desktop or Rancher Desktop yourself, wait until it says it is running, then open OpsBench
+again. The first start after installing a runtime can ask you questions (accept the defaults). On Linux
+with Docker Engine, start Docker (`sudo systemctl start docker`) or restart the computer.
+
+### OpsBench did not answer in time
+
+Open OpsBench again: a cold start after an update can be slow. If it happens again, email
+support@opsbench.fun and attach `launcher.log` from the OpsBench folder.
+
+### The friendly name opens a search page, or nothing
+
+Type the address with `http://` in front, or open OpsBench from your applications. If the name was
+removed from the hosts file, the OpsBench app falls back to `http://opsbench.localhost` (with your
+port) by itself; run the installer again to add the name back.
+
+### `kind: no-key`: no license key was read
+
+OpsBench has no free trial without a key; it shows a screen asking for one. Paste your key there and
+press **Activate**: that is all it needs. If you prefer the `.env` file:
+
+- Your `.env` is not in the OpsBench folder (`~/opsbench/`, where `compose.yaml` lives).
 - You set the key *after* the container started. Fix: `docker compose down && docker compose up -d`.
 
-### `kind: expired-grace` — subscription has expired
+### `kind: refused`: the key was read but cannot be used
 
-Still working, but you have 7 days left. Contact Liman to renew.
+- The key is pasted with hidden line breaks (common from email). Open the key in a plain text editor and confirm it's one line.
+- The key was issued for an older version of OpsBench. Keys from before this version no longer work: email support@opsbench.fun for a new one.
 
-### `kind: expired-blocked` — grace is up
+### `kind: expired-grace`: subscription has expired
 
-Every page returns 503. Contact Liman for a renewed license key, drop it into `.env`, and restart with `docker compose up -d`.
+Still working, for 3 days after the expiry date. Email support@opsbench.fun to renew.
+
+### `kind: expired-blocked`: grace is up
+
+Every page returns 503 and the app shows the licence screen. Email support@opsbench.fun for a renewed license key, paste it on that screen and press **Activate** (no restart needed).
+
+### I changed the key in `.env` but the app still shows the old one
+
+A key pasted in the app is saved and is used instead of the one in `.env`, also after a restart. Paste
+the new key in the app (the licence screen, or the licence button at the bottom of the sidebar). To go
+back to the key in `.env`, delete the saved one; the app notices within a minute:
+
+```bash
+cd ~/opsbench && docker compose exec api rm /data/license.key
+```
+
+### The browser shows `unknown host name`
+
+OpsBench answers only at the friendly name the installer added (when it did), `opsbench.localhost`,
+`localhost` and `127.0.0.1` (with your port). If you reach it under another name (a name you added to
+your hosts file yourself, an SSH tunnel under another name), add that name to `.env` and restart:
+
+```
+DEVOPS_LABS_ALLOWED_HOSTS=my-name.example
+```
 
 ### `denied: denied` when pulling images
 
@@ -162,25 +371,26 @@ docker login ghcr.io -u limanalhassan
 # paste the current PAT
 ```
 
-If `denied` persists, your PAT is either wrong, expired, or doesn't have `read:packages` on the devops-labs packages. Email Liman.
+If `denied` persists, your PAT is either wrong, expired, or doesn't have `read:packages` on the OpsBench packages. Email support@opsbench.fun.
 
 ### Port already in use
 
 ```
-Error response from daemon: Ports are not available: bind for 0.0.0.0:8090 failed
+Error response from daemon: Ports are not available: bind for 127.0.0.1:8090 failed
 ```
 
-Pick a free port by editing `DEVOPS_LABS_PORT` in `.env`, then `docker compose up -d`.
+Pick a free port by editing `DEVOPS_LABS_PORT` in `.env`, then open OpsBench again (or, by hand,
+`docker compose up -d`).
 
 ### I need to move the install to a different machine
 
-The license key is not machine-bound. Copy `~/devops-labs/` (its `compose.yaml`, `.env`, and Docker volumes) to the new machine and `docker compose up -d`. For the volumes, use `docker volume ls` + `docker volume export` or just let the new machine start from scratch; your progress currently lives in the local database inside the data volume.
+The license key is not machine-bound. Copy `~/opsbench/` (its `compose.yaml`, `.env`, and Docker volumes) to the new machine and `docker compose up -d`. For the volumes, use `docker volume ls` + `docker volume export` or just let the new machine start from scratch; your progress currently lives in the local database inside the data volume.
 
 ## Support
 
-Issues, renewals, feature requests: contact **@limanalhassan** on GitHub.
+Issues, renewals, feature requests: email **support@opsbench.fun**.
 
-Please include:
+Please attach `launcher.log` from the OpsBench folder, and if you can, include:
 
 ```bash
 docker compose ps

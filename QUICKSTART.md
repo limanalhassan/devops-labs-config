@@ -1,18 +1,19 @@
 # Quickstart (the easy way)
 
-**Two steps. About 2 minutes.** No files to edit; the installer asks you for everything it needs.
+**Install once, then open OpsBench like any other app.** No files to edit; the installer asks you for
+everything it needs. After this, you never need a terminal or a folder to use OpsBench.
 
-## 1. Install Docker Desktop
+## 1. Install Docker Desktop (or let the installer do it)
 
-If you don't have Docker already:
+OpsBench runs its labs in containers, so it needs Docker Desktop or Rancher Desktop. If you have
+neither, the macOS and Linux installer offers to install Rancher Desktop for you (free, open source).
+On Windows, install Docker Desktop first. To install Docker Desktop yourself:
 
 - Mac: https://www.docker.com/products/docker-desktop/ (pick the Apple Silicon or Intel installer)
 - Windows: https://www.docker.com/products/docker-desktop/
 - Linux: https://docs.docker.com/engine/install/
 
-Open Docker Desktop after installing and wait until it says **"Docker is running"** in the bottom-left corner. (On Mac and Windows the installer will try to open Docker Desktop for you if it's not already running.)
-
-## 2. Run the installer
+## 2. Run the installer (one time)
 
 Open a terminal (Terminal on Mac, PowerShell on Windows, any shell on Linux) and run **one** of these:
 
@@ -23,56 +24,113 @@ curl -fsSL https://raw.githubusercontent.com/limanalhassan/devops-labs-config/ma
 
 **Windows (PowerShell, native):**
 ```powershell
-irm https://raw.githubusercontent.com/limanalhassan/devops-labs-config/main/install.ps1 | iex
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; irm https://raw.githubusercontent.com/limanalhassan/devops-labs-config/main/install.ps1 | iex
 ```
+
+Paste it into **Windows PowerShell** (in the Start menu; every Windows 10 and 11 has it) or PowerShell 7,
+as one line. The first part only switches on the secure connection GitHub needs.
 
 The installer will:
 
-1. Check prerequisites (Docker, Compose, disk, RAM, port).
+1. Check your computer (Docker, disk, memory) and start Docker Desktop or Rancher Desktop if needed.
 2. Ask you for your **pull token** (`github_pat_...`). Hidden as you type.
 3. Ask you for your **license key** (`eyJ...`). Visible so you can confirm the paste.
-4. Ask what **port** you want for the browser UI (default 8090; press Enter to accept).
-5. Pull the images, start the stack, and print the URL to open.
+4. Offer to add a **friendly name** for OpsBench to this computer, so it opens at the same short
+   address in every browser. This needs your password once (on Windows, one "allow changes" prompt).
+   Press **Enter** to say yes or **S** to skip; skipping is fine, OpsBench then opens at
+   `http://opsbench.localhost`.
+5. Pick the port for you (it tries the one that needs no number in the address first).
+6. Download OpsBench, start it, and open it in your browser.
+7. Put **OpsBench** and **Stop OpsBench** in your applications, and make your container runtime start
+   when you log in. It tells you at the end exactly what it turned on, and the address it chose.
 
-That's it. Point your browser at the URL (usually `http://localhost:8090`) and start learning.
+> **Where do the two values come from?** Both are in the welcome email you received. The first (`eyJ...`) is your license key. The second (`github_pat_...`) is your pull token for the Docker images.
 
-> **Where do the two values come from?** Both are in the welcome email you received from Liman. The first (`eyJ...`) is your license key. The second (`github_pat_...`) is your pull token for the Docker images.
+If the installer stops, it says why, and names a log file: `install.log` in your OpsBench folder, or
+`opsbench-install-<date>.log` in your temporary folder when it stopped early. The window stays open.
+Email that file to support@opsbench.fun; it never holds your licence key or pull token.
+
+## 3. Open OpsBench
+
+From now on, open OpsBench the way you open any app. **The OpsBench icon is the way in:**
+
+- **Mac:** Launchpad, Spotlight (press Cmd+Space and type OpsBench), or the Applications folder in
+  your home folder.
+- **Windows:** the Start menu, or the OpsBench icon on your Desktop.
+- **Linux:** your applications menu.
+
+OpsBench starts everything it needs (Docker Desktop or Rancher Desktop too) and opens your browser
+when it is ready. The first start after turning on the computer can take a few minutes; a message
+says "OpsBench is starting" while you wait.
+
+Typing the address yourself also works, as long as you type it with `http://` in front (for example
+`http://opsbench.localhost`, with the port the installer showed if it has one). Without `http://`, some
+browsers search the web for it instead.
+
+**After a restart** nothing is needed: the container runtime starts when you log in (the installer
+turned that on where it safely could, and said so), and OpsBench starts with it. If OpsBench is not
+there yet, open it from your applications and it starts itself.
+
+**To stop OpsBench**, open **Stop OpsBench**. Your progress is kept. Open OpsBench again whenever you
+want to carry on.
+
+A new licence key later on goes into the app itself: open the licence dialog, paste it and press
+**Activate**.
 
 ---
 
 ## FAQ
 
-**Can I pre-fill the values instead of being prompted?** Yes. Create a file at `~/devops-labs/.env` (`%USERPROFILE%\devops-labs\.env` on Windows) with these three lines before running the installer:
+**Can I pre-fill the values instead of being prompted?** Yes. Create a file at `~/opsbench/.env` (`%USERPROFILE%\opsbench\.env` on Windows) with these two lines before running the installer:
 
 ```ini
 DEVOPS_LABS_LICENSE_KEY=<your eyJ... key>
 GHCR_TOKEN=<your github_pat_... token>
-DEVOPS_LABS_PORT=8090
 ```
 
 The installer will skip the prompts for any value it finds in that file. Useful for scripted or unattended installs.
 
-**I don't have an email with the two values.** Contact @limanalhassan on GitHub.
+**I don't have an email with the two values.** Email support@opsbench.fun.
 
 **Can I run everything inside a company VPN / proxy / firewall?** Yes, as long as Docker can reach `ghcr.io` and the installer can reach `raw.githubusercontent.com`. If your IT blocks either, ask them to allow those two hostnames.
 
-**I want to stop it later.**
-```
-cd ~/devops-labs
-docker compose stop
-```
-Resume with `docker compose start`.
+**I want to update to the latest version.** Run the installer again (step 2). It keeps your key, your
+port and your progress.
 
-**I want to update to the latest version.**
-```
-cd ~/devops-labs
-docker compose pull
-docker compose up -d
+**I already have an older version.** Run the installer again (step 2). It asks you to pick one of
+three: **1** upgrade and keep everything (press Enter), **2** clean up the old install and install
+fresh while keeping your progress, or **3** remove everything, your progress too, and start over (you
+type `DELETE` to confirm). Before 2 or 3 removes anything it saves a copy of your progress in the
+`backups` folder inside the OpsBench folder and tells you where. Your progress is kept inside Docker,
+not in the folder, so it is found even if the old folder is gone. If your old licence key no longer
+works, OpsBench asks for the new one when it opens.
+
+**I want to remove OpsBench.** Run the installer with `--uninstall`. It removes the OpsBench apps or
+shortcuts, the friendly name and the start-at-login it turned on, and asks before deleting your
+progress:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/limanalhassan/devops-labs-config/main/install.sh | bash -s -- --uninstall
 ```
 
-**Something's not working.** Open [INSTALL.md](INSTALL.md#troubleshooting). If still stuck, email @limanalhassan on GitHub with the output of:
+```powershell
+$env:DEVOPS_LABS_UNINSTALL = '1'; [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; irm https://raw.githubusercontent.com/limanalhassan/devops-labs-config/main/install.ps1 | iex
 ```
+
+**Something's not working.** OpsBench shows a message in plain words. If it keeps happening, email
+support@opsbench.fun and attach the file `launcher.log` from the OpsBench folder (`~/opsbench` on
+Mac and Linux, `%USERPROFILE%\opsbench` on Windows, or `devops-labs` instead of `opsbench` for an older
+install); the message tells you where it is.
+[INSTALL.md](INSTALL.md#troubleshooting) has more help.
+
+## Advanced (only if support asks you to)
+
+These commands do by hand what the OpsBench app does for you. Run them in the OpsBench folder
+(`cd ~/opsbench`, or `cd ~/devops-labs` for an older install):
+
+```
+docker compose stop      # what Stop OpsBench does
+docker compose up -d     # what OpsBench does when it starts
 docker compose ps
-curl -s http://localhost:8090/api/license
 docker compose logs api | tail -40
 ```
