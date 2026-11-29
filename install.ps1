@@ -11,9 +11,15 @@
 #   3. Downloads compose.yaml and .env.example into %USERPROFILE%\opsbench\ (an older install in
 #      %USERPROFILE%\devops-labs that is upgraded stays there).
 #   4. Asks for your license key, writes .env, picks the port (80 if it can be used).
-#   5. Offers to add a friendly name ($OpsBenchName below) to this computer (optional, one
-#      Windows "allow changes" prompt).
-#   6. Pulls images and starts the stack.
+#   5. Adds a friendly name ($OpsBenchName below) to this computer: one Windows "allow changes"
+#      prompt unless the session is already elevated; when that cannot be done it carries on with
+#      opsbench.localhost.
+#   6. Pulls the app's image and starts it. The app prepares the lab images itself, in the background
+#      (since v0.13.0); lab images already on this computer (an upgrade) are refreshed here, so the
+#      new app never runs old labs. The app signs in with the access code, which is kept in .env and
+#      handed to it by compose.yaml. Every lab image is pulled up front instead when the app could not
+#      sign in for them (no access code in .env, and the engine keeps its sign-in in a credential
+#      store) or with DEVOPS_LABS_PRELOAD_LABS=1 below.
 #   7. Confirms /api/license shows kind=licensed.
 #   8. Adds OpsBench and Stop OpsBench to the Start menu (and OpsBench to the Desktop), and turns
 #      on "start at login" for the container runtime where that is safe.
@@ -26,7 +32,13 @@
 # Paths you can point somewhere else (used for testing, so the real ones are never touched):
 #   DEVOPS_LABS_HOME, DEVOPS_LABS_HOSTS_FILE, DEVOPS_LABS_START_MENU_DIR, DEVOPS_LABS_DESKTOP_DIR,
 #   DEVOPS_LABS_STARTUP_DIR, DEVOPS_LABS_DOCKER_SETTINGS (only ever read), DEVOPS_LABS_RAW.
-# DEVOPS_LABS_FRIENDLY_NAME=skip never offers the hosts-file name.
+# DEVOPS_LABS_FRIENDLY_NAME=skip does not add the hosts-file name (unattended installs and tests):
+# OpsBench opens at opsbench.localhost, and nothing about it is shown.
+# DEVOPS_LABS_PRELOAD_LABS=1 also pulls every lab image during the install (support, or a slow line
+# you want done in one go). Without it the app is pulled, plus the lab images that are already here
+# (an upgrade); the app fetches the rest itself.
+# What the learner sees is kept short and plain (no tool names); the details of every step, the
+# engine's raw output included, go to the install log (install.log in the install folder).
 # DEVOPS_LABS_AUTO_INSTALL=1 with an older install found takes choice 1 (upgrade and keep
 # everything); nothing is ever deleted unattended.
 # OPSBENCH_SELFTEST=1 installs nothing: it runs the installer's own checks on this computer (files
@@ -216,14 +228,49 @@ function Move-RunLog {
     } catch { }
 }
 
-function Say  ($m) { Write-RunLog "==> $m"; Write-Host "==> $m" -ForegroundColor Cyan }
-function Ok   ($m) { Write-RunLog "    [OK] $m"; Write-Host "    [OK] $m" -ForegroundColor Green }
-function Warn ($m) { Write-RunLog "    [!!] $m"; Write-Host "    [!!] $m" -ForegroundColor Yellow }
+# One plain line with a small spinner while a long step runs: the spinner moves on with each line the
+# engine writes (those lines go to the log only). Any other message ends the line first.
+$script:BusyText = ""
+$script:BusyFrame = 0
+function Start-Busy ($m) {
+    Stop-Busy ""
+    Write-RunLog "==> $m"
+    Write-Host -NoNewline "==> $m  " -ForegroundColor Cyan
+    $script:BusyText = "$m"
+    $script:BusyFrame = 0
+}
+function Step-Busy {
+    if (-not $script:BusyText) { return }
+    $c = '|/-\'[$script:BusyFrame % 4]
+    $script:BusyFrame++
+    Write-Host -NoNewline "`b$c"
+}
+function Stop-Busy ($mark) {
+    if (-not $script:BusyText) { return }
+    $script:BusyText = ""
+    if ($mark) { Write-Host "`b$mark" -ForegroundColor Green } else { Write-Host "`b " }
+}
+# Runs a native command with all its output in the log only (never on screen), and returns its exit
+# code. Used for the engine's own output, which names images and counts megabytes. Never given a secret.
+function Invoke-ToLog ([scriptblock]$cmd) {
+    $ErrorActionPreference = 'Continue'
+    Write-RunLog "    $ $cmd"
+    & $cmd 2>&1 | ForEach-Object { Write-RunLog "    $_"; Step-Busy }
+    return $LASTEXITCODE
+}
+
+function Say  ($m) { Stop-Busy ""; Write-RunLog "==> $m"; Write-Host "==> $m" -ForegroundColor Cyan }
+function Ok   ($m) { Stop-Busy ""; Write-RunLog "    [OK] $m"; Write-Host "    [OK] $m" -ForegroundColor Green }
+function Warn ($m) { Stop-Busy ""; Write-RunLog "    [!!] $m"; Write-Host "    [!!] $m" -ForegroundColor Yellow }
 # A plain line of text, logged too.
-function Show-Line ($m) { Write-RunLog "$m"; Write-Host "$m" }
+function Show-Line ($m) { Stop-Busy ""; Write-RunLog "$m"; Write-Host "$m" }
+# For the log only: the details a learner does not need on screen (versions, paths, ports, tool
+# names), kept for support.
+function Note ($m) { Write-RunLog "    $m" }
 # Stops the install. It never calls exit (under `irm | iex` that would close the window): it throws,
 # and the main block at the end shows the message, the log and the support address, and waits.
 function Fail ($m) {
+    Stop-Busy ""
     $script:FailMessage = "$m"
     Write-RunLog "!!  $m"
     Write-Host "!!  $m" -ForegroundColor Red
@@ -328,7 +375,7 @@ function Wait-ForDockerDaemon {
         Warn "Docker Desktop isn't installed. Install it from https://www.docker.com/products/docker-desktop/ and re-run."
         return $false
     }
-    Warn "Docker daemon isn't running. Launching Docker Desktop (first start can take ~60s)..."
+    Warn "Starting Docker Desktop, which OpsBench runs on (the first start takes about a minute)..."
     Start-Process -FilePath $dockerDesktop -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
     for ($i = 0; $i -lt 45; $i++) {
         docker info 2>&1 | Out-Null
@@ -343,15 +390,15 @@ function Check-Prereqs {
     # and an error for the server). Windows PowerShell 5.1 turns such a line into a terminating error
     # under 'Stop', which ended the installer here before Docker Desktop could be started.
     $ErrorActionPreference = 'Continue'
-    Say "Checking prerequisites"
+    Say "Checking this computer"
 
-    Ok "OS: Windows ($([System.Environment]::OSVersion.VersionString))"
+    Note "OS: Windows ($([System.Environment]::OSVersion.VersionString))"
 
     if (-not (Test-Command 'docker')) {
         Fail "Docker is not installed. Install Docker Desktop: https://docs.docker.com/get-docker/"
     }
     $dockerVersion = ((docker version --format '{{.Client.Version}}' 2>$null) | Out-String).Trim()
-    Ok "Docker CLI: $dockerVersion"
+    Note "Docker CLI: $dockerVersion"
 
     docker info 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) {
@@ -359,32 +406,33 @@ function Check-Prereqs {
             Fail "Docker is installed but the daemon isn't up after 90s. Open Docker Desktop manually, wait for 'Engine running', and re-run."
         }
     }
-    Ok "Docker daemon: running"
+    Note "Docker daemon: running"
     $script:RuntimeKind = Get-RuntimeKind
-    if ($script:RuntimeKind -eq 'rancher') { Ok "Container runtime: Rancher Desktop" } else { Ok "Container runtime: Docker Desktop" }
+    if ($script:RuntimeKind -eq 'rancher') { Note "Container runtime: Rancher Desktop" } else { Note "Container runtime: Docker Desktop" }
 
     docker compose version 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        Fail "Docker Compose v2 is required. Update Docker Desktop (it bundles compose)."
+        Fail "OpsBench cannot start here: the engine it runs on is too old (Docker Compose v2 is missing). Update Docker Desktop (it includes it) and run the installer again."
     }
     $composeVersion = ((docker compose version --short 2>$null) | Out-String).Trim()
-    Ok "Docker Compose: $composeVersion"
+    Note "Docker Compose: $composeVersion"
 
     $diskGb = Get-FreeDiskGb
     if ($diskGb -lt $MinDiskGb) {
-        Warn "Only ${diskGb}G free on $($env:USERPROFILE.Substring(0,2)). Recommend at least ${MinDiskGb}G."
+        Warn "Only ${diskGb} GB of free space on $($env:USERPROFILE.Substring(0,2)). OpsBench needs about ${MinDiskGb} GB; it may still fit."
     } else {
-        Ok "Disk: ${diskGb}G free (need ~${MinDiskGb}G)"
+        Note "Disk: ${diskGb}G free (need ~${MinDiskGb}G)"
     }
 
     $ramGb = Get-TotalRamGb
     if ($ramGb -gt 0 -and $ramGb -lt $MinRamGb) {
-        Warn "${ramGb}G total RAM. Recommend at least ${MinRamGb}G. Labs may feel sluggish."
+        Warn "This computer has ${ramGb} GB of memory. OpsBench works best with ${MinRamGb} GB or more; labs may feel slow."
     } elseif ($ramGb -gt 0) {
-        Ok "RAM: ${ramGb}G (need ~${MinRamGb}G)"
+        Note "RAM: ${ramGb}G (need ~${MinRamGb}G)"
     }
 
-    Ok "Docker socket: Docker Desktop handles the socket on Windows."
+    Note "Docker socket: Docker Desktop handles the socket on Windows."
+    Ok "Ready"
 }
 
 # What a registry error means, in a word: refused (the token was not accepted), network (ghcr.io
@@ -400,7 +448,7 @@ function Get-RegistryProblem ($text) {
 
 # Plain words for a refused download token, with what to do about it.
 function Get-TokenRefusedText {
-    return "Your download token (the pull token, github_pat_...) was refused by ghcr.io: it is wrong, copied only in part, or expired (pull tokens are replaced every 90 days). Copy the newest token from your OpsBench email, run the installer again and paste it when asked. If $InstallDir\.env has a GHCR_TOKEN= line, the installer uses that one: put the newest token there. No new token? Email $Support."
+    return "Your access code was not accepted: it is mistyped, copied only in part, or expired (access codes are replaced every 90 days). Copy the newest access code from your OpsBench email, run the installer again and paste it when asked. If $InstallDir\.env has a GHCR_TOKEN= line, the installer uses that one: put the newest code there. No new code? Email $Support."
 }
 
 # One `docker login`; the token goes in through stdin, never on the command line. Returns docker's
@@ -424,25 +472,26 @@ function Read-SecretLine ($prompt) {
 # Signs in to ghcr.io before anything is downloaded, and says plainly when the token is refused.
 function Login-Ghcr {
     $ErrorActionPreference = 'Continue'
-    Say "Signing in to ghcr.io (so Docker can download OpsBench)"
+    Say "Setting up OpsBench"
     $tok = "$env:GHCR_TOKEN".Trim()
     $saved = [bool]$tok
     if (-not $tok) {
-        $tok = (Read-SecretLine "    Paste the pull token you were emailed (github_pat_...)").Trim()
+        $tok = (Read-SecretLine "    Paste the access code you were emailed (it is not shown as you type)").Trim()
     } else {
-        Show-Line "    (using the pull token saved in .env or set in GHCR_TOKEN)"
+        Note "(using the pull token saved in .env or set in GHCR_TOKEN)"
     }
     if (-not $tok) {
-        Fail "No pull token was pasted. Run the installer again and paste the token (github_pat_...) from your OpsBench email when asked. No token? Email $Support."
+        Fail "No access code was pasted. Run the installer again and paste the access code from your OpsBench email when asked. No code? Email $Support."
     }
+    Note "Signing in to ghcr.io as $GhcrUser"
     Add-Secret $tok
     $out = Invoke-GhcrLogin $tok
     if ($script:LoginCode -ne 0 -and $saved -and (Get-RegistryProblem $out) -ne 'network' -and (Test-CanPrompt)) {
         # A saved token (pull tokens are replaced every 90 days, and a reinstall copies the old one
         # over) must not lock the learner out: ask for the new one, and keep it where the old one was.
-        Warn "The saved pull token was not accepted; it has probably expired."
-        $tok = (Read-SecretLine "    Paste the newest pull token you were emailed (github_pat_...)").Trim()
-        if (-not $tok) { Fail "No pull token was pasted. Run the installer again and paste the newest token from your OpsBench email. No token? Email $Support." }
+        Warn "The saved access code was not accepted; it has probably expired."
+        $tok = (Read-SecretLine "    Paste the newest access code you were emailed").Trim()
+        if (-not $tok) { Fail "No access code was pasted. Run the installer again and paste the newest access code from your OpsBench email. No code? Email $Support." }
         Add-Secret $tok
         $out = Invoke-GhcrLogin $tok
         if ($script:LoginCode -eq 0 -and (Get-EnvValue 'GHCR_TOKEN')) { Set-EnvValue 'GHCR_TOKEN' $tok }
@@ -450,11 +499,13 @@ function Login-Ghcr {
     if ($script:LoginCode -ne 0) {
         switch (Get-RegistryProblem $out) {
             'refused' { Fail (Get-TokenRefusedText) }
-            'network' { Fail "ghcr.io, where OpsBench is downloaded from, could not be reached: there is no internet connection, or a firewall, proxy or VPN blocks it. Check the connection and run the installer again. Docker said: $out" }
-            default { Fail "Signing in to ghcr.io did not work. Docker said: $out. Check that Docker Desktop is running, then run the installer again. If it keeps happening, email $Support with the log file named below." }
+            'network' { Fail "OpsBench's servers could not be reached: there is no internet connection, or a firewall, proxy or VPN blocks them. Check the connection and run the installer again. (For support: ghcr.io said: $out)" }
+            default { Fail "Signing in did not work. Check that Docker Desktop is running, then run the installer again. If it keeps happening, email $Support with the log file named below. (For support: docker login said: $out)" }
         }
     }
-    Ok "Signed in to ghcr.io"
+    Note "Signed in to ghcr.io as $GhcrUser"
+    $script:AcceptedToken = $tok
+    if (-not $saved) { Ok "Access code accepted" }
 }
 
 # Before the big download: can this token read OpsBench's images? Reads one image's manifest (a few
@@ -468,7 +519,7 @@ function Test-PullAccess {
     }
     if (-not $ref) { return }
     $out = (docker manifest inspect $ref 2>&1 | ForEach-Object { "$_" } | Out-String).Trim()
-    if ($LASTEXITCODE -eq 0) { Ok "The download token can read OpsBench's images."; return }
+    if ($LASTEXITCODE -eq 0) { Note "The download token can read $ref."; return }
     $short = $out
     if ($short.Length -gt 300) { $short = $short.Substring(0, 300) }
     Write-RunLog "    docker manifest inspect $ref exit code ${LASTEXITCODE}: $short"
@@ -478,25 +529,26 @@ function Test-PullAccess {
     $kind = Get-RegistryProblem $out
     if ($out -match '(?i)credential|experimental|is not a docker command|unknown command') { $kind = 'other' }
     if ($kind -eq 'refused') { Fail (Get-TokenRefusedText) }
-    Warn "Could not check the download token before downloading ($short); downloading anyway."
+    Note "Could not check the download token before downloading ($short); downloading anyway."
 }
 
 function Save-Download ($url, $file) {
     try {
         Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file -TimeoutSec 60
     } catch {
-        Fail "Could not download $url ($($_.Exception.Message)). Check the internet connection and run the installer again."
+        Note "Could not download $url ($($_.Exception.Message))"
+        Fail "OpsBench's setup files could not be fetched. Check the internet connection and run the installer again."
     }
 }
 
 function Fetch-Files {
-    Say "Setting up $InstallDir"
+    Note "Setting up $InstallDir"
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Move-RunLog
     Save-Download "$Raw/compose.yaml" (Join-Path $InstallDir "compose.yaml")
     Save-Download "$Raw/.env.example" (Join-Path $InstallDir ".env.example")
-    Ok "compose.yaml and .env.example in place"
-    Ok "This install's log: $($script:RunLog)"
+    Note "compose.yaml and .env.example in place"
+    Note "This install's log: $($script:RunLog)"
 }
 
 # ---- .env and state helpers --------------------------------------------------------------------
@@ -584,6 +636,8 @@ $script:ReinstallMode = "new" # new | upgrade | clean | wipe
 $script:BackupFile = ""
 $script:CarryKey = ""
 $script:CarryToken = ""
+# The access code docker login accepted in this run; Write-Env saves it in .env (issue #92).
+$script:AcceptedToken = ""
 $script:CarryState = @()
 $script:LicenseNote = ""
 
@@ -635,7 +689,8 @@ function Find-ExistingInstall {
         $p = $line.Split('|')
         if ($p.Count -lt 6) { continue }
         if (-not $p[3].StartsWith($ImagePrefix, [StringComparison]::Ordinal)) {
-            Warn "A container in the Docker project $ComposeProject runs another image ($($p[3])), so it is not OpsBench's; it is left alone."
+            Note "A container in the Docker project $ComposeProject runs another image ($($p[3])): left alone."
+            Warn "Something on this computer uses OpsBench's name but is not OpsBench's; it is left alone."
             continue
         }
         $script:OldContainers += $id
@@ -696,7 +751,7 @@ function Read-AnswerTimed ($prompt, [int]$seconds) {
 # Choice 3 deletes the data volume, so it needs a second, explicit yes that names what is lost.
 function Confirm-Wipe {
     Show-Line ""
-    Warn "Choice 3 deletes, for good, your progress in every lesson and the licence state saved in the app (everything OpsBench keeps in Docker's volume $DataVolume). A copy is saved first in $(Join-Path (Get-CleanTarget) 'backups')."
+    Warn "Choice 3 deletes, for good, your progress in every lesson and the licence state saved in the app. A copy is saved first in $(Join-Path (Get-CleanTarget) 'backups')."
     $ans = Read-AnswerTimed "    To delete them, type DELETE. To keep them, press Enter" $AnswerWait
     if ($null -eq $ans) { Ok "No answer within $([math]::Ceiling($AnswerWait / 60)) minutes, so nothing is deleted." }
     return ("$ans".Trim() -ceq 'DELETE')
@@ -713,7 +768,7 @@ function Select-ReinstallMode {
     }
     if ($script:OldDir) { Show-Line "    Its folder: $($script:OldDir)" }
     if ($script:OldDirGone) { Show-Line "    It was installed from $($script:OldDirGone), which is no longer there. That is fine." }
-    if ($script:HasVolume) { Show-Line "    Your progress is saved inside Docker (the volume $DataVolume), not in a folder." }
+    if ($script:HasVolume) { Note "The volume $DataVolume is there."; Show-Line "    Your progress is kept by OpsBench itself, not in a folder." }
     Show-Line ""
     Show-Line "    What would you like to do?"
     Show-Line "      1) Upgrade and keep everything (recommended)"
@@ -769,11 +824,11 @@ function Read-CarryOver ($dir) {
 function Write-CarryOver {
     if ($script:CarryKey -and -not (Get-EnvValue 'DEVOPS_LABS_LICENSE_KEY')) {
         Set-EnvValue 'DEVOPS_LABS_LICENSE_KEY' $script:CarryKey
-        Ok "Copied your licence key from the old install's settings (if it is an old key, OpsBench asks for a new one when it opens)."
+        Note "Copied the licence key from the old install's .env."
     }
     if ($script:CarryToken -and -not (Get-EnvValue 'GHCR_TOKEN') -and -not $env:GHCR_TOKEN) {
         Set-EnvValue 'GHCR_TOKEN' $script:CarryToken
-        Ok "Copied your pull token from the old install's settings."
+        Note "Copied GHCR_TOKEN from the old install's .env."
     }
     foreach ($kv in $script:CarryState) {
         $i = $kv.IndexOf('=')
@@ -814,7 +869,7 @@ function Remove-OwnLabs ([switch]$Networks) {
     $labs = @(docker ps -aq --filter "label=$LabLabel" --filter $own 2>$null | Where-Object { $_ })
     if ($labs.Count -gt 0) {
         docker rm -f @($labs) 2>&1 | Out-Null
-        Ok "Removed $($labs.Count) old lab container(s)."
+        Note "Removed $($labs.Count) old lab container(s)."
     }
     if (-not $Networks) { return }
     foreach ($n in @(docker network ls -q --filter "label=$LabLabel" --filter $own 2>$null | Where-Object { $_ })) {
@@ -842,10 +897,10 @@ function Get-BackupImage {
 # is complete. Returns $false (leaving nothing behind) when it fails.
 function Backup-Progress ($target) {
     $ErrorActionPreference = 'Continue'
-    if (-not $script:HasVolume) { Ok "There is no saved progress to copy (no volume $DataVolume)."; return $true }
+    if (-not $script:HasVolume) { Note "No volume $DataVolume, so no copy to make."; Ok "There is no saved progress to copy."; return $true }
     Say "Saving a copy of your progress before anything is removed"
     $image = Get-BackupImage
-    if (-not $image) { Warn "No OpsBench image is on this computer to make the copy with."; return $false }
+    if (-not $image) { Note "No OpsBench image is on this computer to make the copy with (the copy never fetches one)."; Warn "OpsBench has nothing on this computer to make the copy with."; return $false }
     $madeTarget = -not (Test-Path $target)
     $dir = Join-Path $target "backups"
     $madeDir = -not (Test-Path $dir)
@@ -977,8 +1032,8 @@ function Clear-OldInstall ($target) {
     Find-OldInstallId
     if ($script:OldContainers.Count -gt 0) {
         docker rm -f @($script:OldContainers) 2>&1 | Out-Null
-        if ($LASTEXITCODE -eq 0) { Ok "Stopped and removed the old OpsBench app container." }
-        else { Warn "The old OpsBench app container could not be removed; the new install replaces it." }
+        if ($LASTEXITCODE -eq 0) { Note "Removed the old app container(s)."; Ok "Stopped the old OpsBench." }
+        else { Note "docker rm -f of the old app container failed"; Warn "The old OpsBench could not be stopped; the new one replaces it." }
     }
     if ($script:ReinstallMode -eq 'wipe') { Remove-OwnLabs -Networks } else { Remove-OwnLabs }
     # The app's own network (devops-labs_default); Docker refuses to remove one still in use.
@@ -1002,7 +1057,7 @@ function Clear-OldInstall ($target) {
             try { $desc = (New-Object -ComObject WScript.Shell).CreateShortcut($s).Description } catch { }
             if ($desc -like '*OpsBench installer*') {
                 Remove-Item -Force -ErrorAction SilentlyContinue $s
-                Ok "Removed the old Startup shortcut $s."
+                Note "Removed the old Startup shortcut $s."
             }
         }
     }
@@ -1015,15 +1070,18 @@ function Remove-DataVolume {
     # deleted either, even if Docker would answer now.
     if (-not $script:HasVolume) { return }
     if (-not $script:BackupFile -or -not (Test-Path $script:BackupFile) -or (Get-Item $script:BackupFile).Length -le 0) {
-        Warn "There is no safety copy of your progress, so the volume $DataVolume was not deleted."
+        Note "No safety copy: the volume $DataVolume was not deleted."
+        Warn "There is no safety copy of your progress, so your old progress was not deleted."
         return
     }
     docker volume rm $DataVolume 2>&1 | Out-Null
     if ($LASTEXITCODE -eq 0) {
         $copy = if ($script:BackupFile) { " A copy is in $($script:BackupFile)." } else { "" }
-        Ok "Deleted your old progress (the volume $DataVolume).$copy"
+        Note "Deleted the volume $DataVolume."
+        Ok "Deleted your old progress.$copy"
     } else {
-        Warn "The volume $DataVolume could not be deleted (a container still uses it), so your old progress stays."
+        Note "docker volume rm $DataVolume failed (a container still uses it)."
+        Warn "Your old progress could not be deleted (it is still in use), so it stays."
     }
 }
 
@@ -1035,7 +1093,8 @@ function Invoke-ReinstallMode {
             if ($script:OldDir -and $script:OldDir -ne $target) { Read-CarryOver $script:OldDir }
             Use-InstallDir $target
             Write-CarryOver
-            Ok "Upgrading OpsBench in $($script:InstallDir). Your progress is kept."
+            Note "Upgrading in $($script:InstallDir)"
+            Ok "Upgrading OpsBench. Your progress is kept."
         }
         { $_ -in 'clean', 'wipe' } {
             $target = Get-CleanTarget
@@ -1047,8 +1106,9 @@ function Invoke-ReinstallMode {
             if ($script:ReinstallMode -eq 'wipe') { Remove-DataVolume }
             Use-InstallDir $target -Reset
             Write-CarryOver
-            if ($script:ReinstallMode -eq 'wipe') { Ok "Installing fresh in $($script:InstallDir)." }
-            else { Ok "Installing fresh in $($script:InstallDir). Your progress is kept (it is in Docker's volume $DataVolume)." }
+            Note "Installing fresh in $($script:InstallDir)"
+            if ($script:ReinstallMode -eq 'wipe') { Ok "Installing fresh." }
+            else { Ok "Installing fresh. Your progress is kept." }
         }
     }
 }
@@ -1074,7 +1134,7 @@ function Remove-UnusedOpsBenchImages {
             $repos += (($ref -split '@')[0] -replace ':[^:/]*$', '')
         }
     } finally { Pop-Location }
-    if ($keep.Count -eq 0) { Warn "Could not tell which images the new version uses, so no old image was removed."; return }
+    if ($keep.Count -eq 0) { Note "Could not tell which images the new version uses, so no old image was removed."; return }
     $removed = 0
     foreach ($img in @(Get-OpsBenchImages)) {
         if ($repos -cnotcontains $img.Repo) { continue }
@@ -1083,7 +1143,7 @@ function Remove-UnusedOpsBenchImages {
         docker rmi $ref 2>&1 | Out-Null
         if ($LASTEXITCODE -eq 0) { $removed++ }
     }
-    if ($removed -gt 0) { Ok "Removed $removed old OpsBench image(s) the new version does not use." }
+    if ($removed -gt 0) { Note "Removed $removed old OpsBench image(s) the new version does not use." }
 }
 
 # ---- the port ----------------------------------------------------------------------------------
@@ -1118,7 +1178,7 @@ function Choose-Port {
         if ((Get-EnvValue 'DEVOPS_LABS_PORT') -ne $port) { Set-EnvValue 'DEVOPS_LABS_PORT' $port }
         $script:PortPlan = 'keep'
         $script:PortReason = "port $port is the one this install already uses"
-        Ok "Keeping port $port from .env."
+        Note "Keeping port $port from .env."
         return
     }
     # An older install whose .env has no port line still runs on the port compose gave it (8090):
@@ -1128,7 +1188,7 @@ function Choose-Port {
         Set-EnvValue 'DEVOPS_LABS_PORT' $port
         $script:PortPlan = 'keep'
         $script:PortReason = "port $port is the one this install already uses"
-        Ok "Keeping port $port, which OpsBench already runs on."
+        Note "Keeping port $port, which OpsBench already runs on."
         return
     }
     if (Test-PortInUse 80) {
@@ -1136,31 +1196,39 @@ function Choose-Port {
         if (-not $port) { Fail "No free port from $FallbackPort on. Set DEVOPS_LABS_PORT=<free port> in $InstallDir\.env and re-run." }
         $script:PortPlan = 'fallback'
         $script:PortReason = "port 80 is used by another program on this computer, so OpsBench uses port $port"
-        Ok "Port 80 is used by another program (left alone). OpsBench will use port $port."
+        Note "Port 80 is used by another program (left alone). OpsBench will use port $port."
     } else {
         $port = 80
         $script:PortPlan = 'try80'
-        Ok "Port 80 looks free. OpsBench will try it first, so the address needs no port number."
+        Note "Port 80 looks free. OpsBench will try it first, so the address needs no port number."
     }
     Set-EnvValue 'DEVOPS_LABS_PORT' $port
 }
 
 function Write-Env {
     $envFile = Join-Path $InstallDir ".env"
-    Say "Writing $envFile"
+    Note "Writing $envFile"
     $hasKey = $false
     if (Test-Path $envFile) {
         if (Get-Content $envFile -Encoding UTF8 | Select-String -Pattern '^DEVOPS_LABS_LICENSE_KEY=..') { $hasKey = $true }
     }
     if ($hasKey) {
-        Ok "An existing .env already has a license key; keeping it. Delete it to redo."
+        Note "An existing .env already has a license key; keeping it. Delete it to redo."
     } else {
         $key = $env:DEVOPS_LABS_LICENSE_KEY
         if (-not $key) {
-            $key = Read-Host "    License key you were emailed (eyJ...)"
+            $key = Read-Host "    Paste the licence key you were emailed (it starts with eyJ)"
         }
         Set-EnvValue 'DEVOPS_LABS_LICENSE_KEY' $key
-        Ok "License key saved in .env."
+        Note "License key saved in .env."
+        if ("$key".Trim()) { Ok "Licence key saved" }
+    }
+    # The access code that was just accepted is kept in .env too (issue #92): compose.yaml hands it to
+    # the app, which signs in with it to prepare the labs itself, whatever the engine keeps its own
+    # sign-in in. A pasted code used to be kept by the engine only, so the app could not use it.
+    if ($script:AcceptedToken -and ((Get-EnvValue 'GHCR_TOKEN') -cne $script:AcceptedToken)) {
+        Set-EnvValue 'GHCR_TOKEN' $script:AcceptedToken
+        Note "Access code saved in .env."
     }
     Choose-Port
 }
@@ -1234,26 +1302,51 @@ function Get-SystemPowerShell {
 # $mode = add|remove. $allowElevation = $false for unattended runs (no prompt can be answered).
 # Returns $true when the edit ran and succeeded. The edit always runs in a child PowerShell, so the
 # script's own `exit` cannot end this installer.
-function Invoke-HostsEdit ($mode, $allowElevation) {
+# The command line that runs the hosts-file edit script in a separate PowerShell (the script ends with
+# `exit <code>`, which must not end the installer).
+function Get-HostsEditArgs ($mode) {
     $cmd = "& { $HostsEditScript } -Mode $(Quote-Ps $mode) -File $(Quote-Ps $HostsFile) -Line $(Quote-Ps (Get-HostsLine)) -Marker $(Quote-Ps $HostsMarker)"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
-    $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
+    return @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
+}
+
+# Waits for the edit's PowerShell and says whether it worked.
+function Wait-HostsEdit ($p) {
+    $null = $p.Handle
+    if (-not $p.WaitForExit(120000)) { try { $p.Kill() } catch { }; return $false }
+    return ($p.ExitCode -eq 0)
+}
+
+# The hosts-file edit itself, for a caller that already has the rights to write the file (an elevated
+# session, a packaged installer that runs as administrator, or a test file that can be written). It
+# never asks for anything. $mode = add|remove.
+function Invoke-HostsEditWithRights ($mode) {
     # -WindowStyle exists only on Windows (a test run elsewhere leaves it out).
     $hidden = @{}
     if ($script:OnWindows) { $hidden = @{ WindowStyle = 'Hidden' } }
     try {
-        if ((Test-IsAdmin) -or (Test-CanWriteFile $HostsFile)) {
-            $p = Start-Process -FilePath (Get-SystemPowerShell) @hidden -PassThru -ArgumentList $psArgs
-        } elseif ($allowElevation -and $HostsFile -eq $SystemHostsFile) {
-            # -Verb RunAs shows the Windows "allow changes" prompt. Saying No throws.
-            $p = Start-Process -FilePath (Get-SystemPowerShell) -Verb RunAs @hidden -PassThru -ArgumentList $psArgs
-        } else {
-            return $false
-        }
-        $null = $p.Handle
-        if (-not $p.WaitForExit(120000)) { try { $p.Kill() } catch { }; return $false }
-        return ($p.ExitCode -eq 0)
+        $p = Start-Process -FilePath (Get-SystemPowerShell) @hidden -PassThru -ArgumentList (Get-HostsEditArgs $mode)
+        return (Wait-HostsEdit $p)
     } catch {
+        Write-RunLog "    hosts edit failed: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+# Gets the rights and runs the same edit: directly when this session may already write the file,
+# else (only for the system hosts file, and only when $allowElevation) through the Windows "allow
+# changes" prompt.
+function Invoke-HostsEdit ($mode, $allowElevation) {
+    if ((Test-IsAdmin) -or (Test-CanWriteFile $HostsFile)) { return (Invoke-HostsEditWithRights $mode) }
+    if (-not ($allowElevation -and $HostsFile -eq $SystemHostsFile)) { return $false }
+    $hidden = @{}
+    if ($script:OnWindows) { $hidden = @{ WindowStyle = 'Hidden' } }
+    try {
+        # -Verb RunAs shows the Windows "allow changes" prompt. Saying No throws.
+        $p = Start-Process -FilePath (Get-SystemPowerShell) -Verb RunAs @hidden -PassThru -ArgumentList (Get-HostsEditArgs $mode)
+        return (Wait-HostsEdit $p)
+    } catch {
+        Write-RunLog "    hosts edit (elevated) failed: $($_.Exception.Message)"
         return $false
     }
 }
@@ -1285,16 +1378,22 @@ function Use-FriendlyName ($why) {
     if ((Get-EnvValue 'DEVOPS_LABS_PUBLIC_HOST') -ne $OpsBenchName) { Set-EnvValue 'DEVOPS_LABS_PUBLIC_HOST' $OpsBenchName }
     Add-State 'PUBLIC_HOST' $OpsBenchName
     $script:NameReason = $why
-    Ok "OpsBench opens at the name $OpsBenchName ($why)."
+    Note "OpsBench opens at the name $OpsBenchName ($why)."
 }
 
-# Section 15 A of the design: offer the hosts-file name; any "no" falls back to opsbench.localhost.
+# Section 15 A of the design: the hosts-file name is the normal path, not a choice. Nothing is asked
+# when this session may already write the file (elevated, or a packaged installer); otherwise one
+# short line comes before the Windows "allow changes" prompt. When it cannot be done (the prompt
+# declined, no administrator rights, no window, an unattended run, DEVOPS_LABS_FRIENDLY_NAME=skip) the
+# install goes on with opsbench.localhost and the reason is in the log. The screen shows one plain
+# line, and only when the Windows prompt was shown; the closing summary names the address either way.
 function Setup-FriendlyName {
-    Say "Choosing the address OpsBench opens at"
+    Note "Choosing the address OpsBench opens at"
+    $asked = $false
     $current = Get-EnvValue 'DEVOPS_LABS_PUBLIC_HOST'
     if ($current -and $current -ne $OpsBenchName -and $current -ne $DefaultPublicHost -and $current -ne (Get-State 'PUBLIC_HOST')) {
         $script:NameReason = "you set the name $current in .env"
-        Ok "Keeping your own name $current from .env."
+        Note "Keeping your own name $current from .env."
         return
     }
     if ((Test-HostsHasLine) -and (Test-NameResolves)) {
@@ -1307,21 +1406,22 @@ function Setup-FriendlyName {
         $why = "DEVOPS_LABS_FRIENDLY_NAME=skip was set"
     } elseif (-not (Test-Path $HostsFile)) {
         $why = "there is no hosts file at $HostsFile"
+    } elseif ((Test-IsAdmin) -or (Test-CanWriteFile $HostsFile)) {
+        # Already allowed to write it: nothing to ask.
     } elseif ($env:DEVOPS_LABS_AUTO_INSTALL -eq '1') {
-        # Unattended: no question, and no "allow changes" prompt nobody would answer.
-        $allowElevation = $false
+        $why = "an unattended install cannot show the Windows prompt"
     } elseif (-not (Test-CanPrompt)) {
-        $why = "there was no window to ask you (run the installer again in PowerShell to add it)"
+        $why = "there was no window to show the Windows prompt in (run the installer again in PowerShell to add it)"
     } else {
         Show-Line ""
-        Show-Line "    OpsBench would like to add the name $OpsBenchName to this computer so it opens at a"
-        Show-Line "    friendly address. Windows will ask you to allow this once. Press Enter to continue or S to skip."
-        $ans = Read-Host "    "
-        if ($ans -match '^(s|skip|n|no)$') { $why = "you chose to skip it" }
+        Show-Line "    Windows will now ask you to allow OpsBench to finish setting up."
+        $asked = $true
     }
     if (-not $why) {
         if (Invoke-HostsEdit 'add' $allowElevation) {
             Add-State 'HOSTS_LINE' '1'
+            if ($asked) { Ok "Done" }
+            $asked = $false
             if ((Test-HostsHasLine) -and (Test-NameResolves)) {
                 Use-FriendlyName "the name $OpsBenchName was added to this computer"
                 return
@@ -1333,7 +1433,11 @@ function Setup-FriendlyName {
     }
     if ($current -eq $OpsBenchName) { Remove-EnvValue 'DEVOPS_LABS_PUBLIC_HOST' }
     $script:NameReason = "the name $OpsBenchName was not added: $why"
-    Ok "Not adding $OpsBenchName ($why). OpsBench opens at $DefaultPublicHost instead; that is fine."
+    Note "Not adding $OpsBenchName ($why). OpsBench opens at $DefaultPublicHost instead; that is fine."
+    # No address here: the port is not final yet (port 80 is tried when the app starts), and the
+    # closing summary shows the address that was really used.
+    # $asked is still set only when the Windows prompt was shown and the change was not made.
+    if ($asked) { Show-Line "    Carrying on without that. OpsBench works the same." }
 }
 
 # ---- start -------------------------------------------------------------------------------------
@@ -1350,8 +1454,8 @@ function Test-Healthy ($port) {
 function Start-ApiAndWait ($port, $budget) {
     # Native tools may write to stderr; under 'Stop' Windows PowerShell 5.1 would end the installer.
     $ErrorActionPreference = 'Continue'
-    docker compose up -d --force-recreate api | Out-Null
-    if ($LASTEXITCODE -ne 0) { return $false }
+    $upCode = Invoke-ToLog { docker compose up -d --force-recreate api }
+    if ($upCode -ne 0) { return $false }
     $insideOk = 0
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt $budget) {
@@ -1367,6 +1471,83 @@ function Start-ApiAndWait ($port, $budget) {
     return $false
 }
 
+# An upgrade: the lab images already on this computer are brought up to the new version too, before
+# the new app starts. The app and its lab images are released together and nothing checks one against
+# the other, so a new app would otherwise run its lessons in old lab images until its own update
+# check has fetched them (a minute after it starts, when "Prepare labs in the background" is on; never
+# when it is off or paused). Only images that are here already, with the tag the new app uses, are
+# fetched: a new install has none, so it fetches nothing here. A failure is not fatal (the app's
+# update check tries again); the engine's output goes to the log. Run from the install folder.
+function Update-PresentLabs {
+    $ErrorActionPreference = 'Continue'
+    $app = ""
+    foreach ($ref in @(docker compose --profile images config --images 2>$null | Where-Object { $_ })) {
+        $ref = "$ref".Trim()
+        if ($ref.StartsWith($ImagePrefix + 'api:', [StringComparison]::Ordinal)) { $app = $ref }
+    }
+    if (-not $app) {
+        Note "Could not tell which version the new app is, so no lab image was refreshed (the app's update check does it)."
+        return
+    }
+    $tag = $app.Substring($app.LastIndexOf(':') + 1)
+    $n = 0
+    $failed = 0
+    foreach ($img in @(Get-OpsBenchImages)) {
+        if (-not [string]::Equals("$($img.Tag)", $tag, [StringComparison]::Ordinal)) { continue }
+        $ref = "$($img.Repo):$($img.Tag)"
+        if ([string]::Equals($ref, $app, [StringComparison]::Ordinal)) { continue }
+        $n++
+        Note "Refreshing $ref"
+        $code = Invoke-ToLog { docker pull $ref }
+        if ($code -ne 0) { $failed++ }
+    }
+    if ($n -gt 0) {
+        Note "Refreshed the $n lab image(s) already on this computer ($failed could not be fetched; the app's update check tries those again)."
+    }
+}
+
+# Can the app fetch lab images by itself? Since issue #92 it signs in with the access code from .env,
+# which compose.yaml passes to it (GHCR_TOKEN): then it can, whatever the engine keeps its own sign-in
+# in. Without the code in .env (or with a compose.yaml that does not pass it on) the app falls back to
+# the engine's saved sign-in, which it can only read from .docker\config.json in the user's folder
+# (compose.yaml mounts that one file), and only when the engine keeps it there. Docker Desktop and
+# Rancher Desktop usually keep it in the Windows credential store instead ("credsStore" in that file),
+# which the app cannot reach: its downloads would then never start, and a new install would have no
+# lab at all. So in that case, unless the file holds a sign-in for ghcr.io and names no credential
+# store, the installer fetches every lab image itself, as it always did. Only the shape of the file
+# is looked at; nothing of it is kept or logged.
+function Test-ComposePassesCode {
+    $file = Join-Path $InstallDir "compose.yaml"
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $false }
+    return [bool](Select-String -LiteralPath $file -Pattern '^\s*-\s*GHCR_TOKEN=\$\{GHCR_TOKEN' -CaseSensitive -Quiet -ErrorAction SilentlyContinue)
+}
+
+# An install pinned to one app version (DEVOPS_LABS_VERSION in .env, anything but the moving "0" or
+# "latest") may run an app from before issue #92, which ignores the code it is handed: it is not
+# counted on, and the answer comes from the shape of config.json as before.
+function Test-AppVersionPinned {
+    $pin = Get-EnvValue 'DEVOPS_LABS_VERSION'
+    return [bool]($pin -and ($pin -cne '0') -and ($pin -cne 'latest'))
+}
+
+function Test-AppCanFetchLabs {
+    try {
+        if ((Get-EnvValue 'GHCR_TOKEN') -and (Test-ComposePassesCode) -and -not (Test-AppVersionPinned)) { return $true }
+        $file = Join-Path (Join-Path $env:USERPROFILE '.docker') 'config.json'
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $false }
+        $cfg = [IO.File]::ReadAllText($file, $script:Utf8NoBom) | ConvertFrom-Json
+        if ("$($cfg.credsStore)") { return $false }
+        if ($cfg.credHelpers) {
+            foreach ($h in $cfg.credHelpers.PSObject.Properties) { if ($h.Name -like '*ghcr.io*') { return $false } }
+        }
+        if (-not $cfg.auths) { return $false }
+        foreach ($a in $cfg.auths.PSObject.Properties) {
+            if ($a.Name -like '*ghcr.io*' -and $a.Value -and "$($a.Value.auth)") { return $true }
+        }
+    } catch { }
+    return $false
+}
+
 function Start-Stack {
     # Lab containers this install's app started are removed BEFORE the pull+recreate. Otherwise a
     # running lesson keeps a stale sidecar image (e.g. the old Gitea) alive while the api gets
@@ -1375,11 +1556,24 @@ function Start-Stack {
     # another OpsBench on the same computer stay. When the id cannot be told (the old app is not
     # running), nothing is removed here; the app removes its own left-over labs and their networks
     # when it starts.
-    Say "Stopping any running lab containers (so the upgrade actually takes effect)"
+    Note "Stopping any running lab containers (so the upgrade actually takes effect)"
     Find-OldInstallId
     Remove-OwnLabs
 
-    Say "Pulling images (first time: about two minutes; upgrades: seconds)"
+    # Only the app's image by default: since v0.13.0 the app prepares the lab images itself, in the
+    # background (api/devops_labs/downloads.py), the lab the learner opens first. Lab images that are
+    # already here (an upgrade) are refreshed too, see Update-PresentLabs. The app signs in with the
+    # access code from .env. When it cannot sign in for them (Test-AppCanFetchLabs: no code in .env and
+    # no sign-in it can read), or with DEVOPS_LABS_PRELOAD_LABS=1, every lab image is pulled
+    # here, as before. The engine's raw output (image names, megabytes) goes to the log; the screen
+    # shows one line.
+    $preload = ($env:DEVOPS_LABS_PRELOAD_LABS -eq '1')
+    if (-not $preload -and -not (Test-AppCanFetchLabs)) {
+        $preload = $true
+        Note "The app cannot be counted on to sign in with the access code (none in .env, compose.yaml does not pass it on, or .env pins an app version), and the engine keeps its ghcr.io sign-in where the app cannot read it (a credential store, or no entry in .docker\config.json), so the installer fetches every lab image itself."
+    }
+    if ($preload) { Start-Busy "Getting OpsBench and all its labs ready (this can take a while)..." }
+    else { Start-Busy "Getting OpsBench ready..." }
     Push-Location $InstallDir
     try {
         # Docker Compose writes progress to stderr. Under $ErrorActionPreference='Stop'
@@ -1387,22 +1581,19 @@ function Start-Stack {
         # stderr line as a terminating NativeCommandError and kills the script, even
         # when docker's own exit code is 0. We can't change compose's behaviour, so
         # we temporarily downgrade to 'Continue' around compose calls and judge
-        # success from $LASTEXITCODE instead.
+        # success from the exit code instead.
         $savedPreference = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            # `--profile images` picks up every lab image too (workspace-*, gitea-sidecar,
-            # etc.). Without it, `docker compose pull` would only refresh the api and
-            # leave the per-lesson images on whatever was cached from last time, which
-            # is the "stuck on stale containers" bug this installer is trying to avoid.
             Test-PullAccess
-            docker compose --profile images pull
-            $pullCode = $LASTEXITCODE
+            if ($preload) { $pullCode = Invoke-ToLog { docker compose --profile images pull } }
+            else { $pullCode = Invoke-ToLog { docker compose pull api } }
             Write-RunLog "    docker compose pull exit code $pullCode"
             if ($pullCode -ne 0) {
-                Fail "The download of OpsBench's images stopped (docker compose pull, exit code $pullCode). The messages just above say why: 'unauthorized' or 'denied' means the download token was refused (put the newest token from your email in $InstallDir\.env as GHCR_TOKEN=, or delete that line and run the installer again to paste it); 'no space left on device' means the disk is full; a timeout means the connection dropped. Run the installer again: what was already downloaded is kept."
+                Fail "OpsBench could not be fetched. Check the internet connection and the free space on this computer, then run the installer again (what was already fetched is kept). If the install log says 'unauthorized' or 'denied', the access code was refused: put the newest one from your email in $InstallDir\.env as GHCR_TOKEN=, or delete that line and run the installer again to paste it."
             }
-            Say "Starting the stack"
+            if (-not $preload) { Update-PresentLabs }
+            Note "Starting the stack"
             # --force-recreate: a previous install may have left an api container
             # around with a stale port mapping OR an older image id. Without
             # --force-recreate, 'up' just starts it again with the old binding.
@@ -1410,23 +1601,22 @@ function Start-Stack {
             if ($script:PortPlan -eq 'try80') {
                 if (Start-ApiAndWait 80 90) {
                     $script:PortReason = "port 80 was free, so the address needs no port number"
-                    Ok "OpsBench answers on port 80."
+                    Note "OpsBench answers on port 80."
                 } else {
-                    Warn "Port 80 cannot be used on this computer (another program has it, or the container runtime does not allow it). Nothing else was changed."
-                    docker compose down 2>&1 | Out-Null
+                    Note "Port 80 cannot be used on this computer (another program has it, or the container runtime does not allow it). Nothing else was changed."
+                    $null = Invoke-ToLog { docker compose down }
                     $fallback = Get-NextFreePort $FallbackPort
-                    if (-not $fallback) { Fail "No free port from $FallbackPort on. Set DEVOPS_LABS_PORT=<free port> in $InstallDir\.env and re-run." }
+                    if (-not $fallback) { Fail "OpsBench found no free port on this computer (tried $FallbackPort and the ports after it). Set DEVOPS_LABS_PORT=<free port> in $InstallDir\.env and run the installer again." }
                     Set-EnvValue 'DEVOPS_LABS_PORT' $fallback
                     $script:PortReason = "port 80 could not be used on this computer, so OpsBench uses port $fallback"
-                    Ok "Using port $fallback instead."
-                    docker compose up -d --force-recreate api | Out-Null
-                    if ($LASTEXITCODE -ne 0) { Fail "OpsBench's container did not start (docker compose up, exit code $LASTEXITCODE). The messages just above say why. Run the installer again; if it keeps happening, email $Support with the log file named below." }
+                    Note "Using port $fallback instead."
+                    $upCode = Invoke-ToLog { docker compose up -d --force-recreate api }
+                    if ($upCode -ne 0) { Fail "OpsBench did not start. Run the installer again; if it keeps happening, email $Support with the log file named below." }
                 }
             } else {
-                docker compose up -d --force-recreate api | Out-Null
-                $upCode = $LASTEXITCODE
+                $upCode = Invoke-ToLog { docker compose up -d --force-recreate api }
                 if ($upCode -ne 0) {
-                    Fail "OpsBench's container did not start (docker compose up, exit code $upCode). The messages just above say why. Run the installer again; if it keeps happening, email $Support with the log file named below."
+                    Fail "OpsBench did not start. Run the installer again; if it keeps happening, email $Support with the log file named below."
                 }
             }
 
@@ -1440,7 +1630,7 @@ function Start-Stack {
             if ($pruneOutput -match 'Total reclaimed space:\s+(.+)') {
                 $reclaimed = $Matches[1].Trim()
                 if ($reclaimed -and $reclaimed -ne '0B') {
-                    Ok "Reclaimed $reclaimed of disk from old image layers."
+                    Note "Reclaimed $reclaimed of disk from old image layers."
                 }
             }
         } finally {
@@ -1450,15 +1640,15 @@ function Start-Stack {
         Pop-Location
     }
 
-    Say "Confirming the license took effect"
+    Note "Confirming the license took effect"
     # Get-EnvValue strips CR, whitespace and quotes. Without this, a Windows-style line ending or
     # surrounding quotes in .env would leave junk in $port and Invoke-RestMethod would silently
     # fail against a malformed URL.
     $port = Get-EnvValue 'DEVOPS_LABS_PORT'
     if ($port -notmatch '^\d+$') {
-        Fail "DEVOPS_LABS_PORT in $InstallDir\.env is not a valid number (got '$port'). Fix it and re-run."
+        Fail "The port in OpsBench's settings is not a number (DEVOPS_LABS_PORT='$port' in $InstallDir\.env). Fix it and run the installer again."
     }
-    Show-Line "    (polling http://127.0.0.1:$port/api/license)"
+    Note "(polling http://127.0.0.1:$port/api/license)"
 
     # Poll /api/license for up to 60s (slow first-start after a cold pull).
     $status = $null
@@ -1467,41 +1657,45 @@ function Start-Stack {
             $status = Invoke-RestMethod -UseBasicParsing -Uri "http://127.0.0.1:$port/api/license" -TimeoutSec 5
             if ($status) { break }
         } catch { }
+        Step-Busy
         Start-Sleep -Seconds 2
     }
 
+    # The diagnosis (port mapping, the app's last 40 log lines) goes to the install log.
     function Stop-AndFail ($msg) {
-        Warn "Container port mapping (so you can see where traffic should land):"
+        Note "Container port mapping:"
         $savedPreference = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        try { docker port devops-labs-api-1 2>&1 | ForEach-Object { Show-Line "        $_" } } catch { }
-        Warn "Last 40 lines of the api container log (for diagnosis):"
+        try { $null = Invoke-ToLog { docker port devops-labs-api-1 } } catch { }
+        Note "Last 40 lines of the api container log:"
         Push-Location $InstallDir
-        try { docker compose logs api --tail 40 2>&1 | ForEach-Object { Show-Line "        $_" } } catch { }
-        Warn "Tearing down the half-started stack so it doesn't sit in a broken state..."
-        try { docker compose down | Out-Null } catch { }
+        try { $null = Invoke-ToLog { docker compose logs api --tail 40 } } catch { }
+        Note "Tearing down the half-started stack so it doesn't sit in a broken state."
+        try { $null = Invoke-ToLog { docker compose down } } catch { }
         $ErrorActionPreference = $savedPreference
         Pop-Location
         Fail $msg
     }
 
     if (-not $status) {
-        Stop-AndFail "The API never responded on http://127.0.0.1:$port/api/license after 60s. Likely a boot issue; check 'docker compose -p devops-labs logs api' for the real error."
+        Note "The API never responded on http://127.0.0.1:$port/api/license after 60s."
+        Stop-AndFail "OpsBench started but did not answer within a minute. Run the installer again; if it keeps happening, email $Support with the log file named below."
     } else {
         switch ($status.kind) {
-            "licensed"        { Ok "License is active." }
+            "licensed"        { Note "License is active." }
             # The app has its own enter-a-key screen (design section 14), so it keeps running: this
             # is how a reinstall that carried over an older key ends, and the progress is safe.
-            "no-key"          { $script:LicenseNote = "OpsBench needs your licence key: it asks for it when it opens. Paste the key you were emailed and press Activate. No key yet? Email $Support."; Warn $script:LicenseNote }
-            "refused"         { $script:LicenseNote = "Your licence key was not accepted (keys from before this version no longer work). OpsBench asks for a key when it opens: paste the new key you were emailed and press Activate. No new key yet? Email $Support."; Warn $script:LicenseNote }
-            "expired-grace"   { Warn "License is in the 3-day grace period. The app works, but please renew soon." }
-            "expired-blocked" { Stop-AndFail "License is expired past its 3-day grace period. The API will return 503 on every request. Email $Support for a renewal, then update $InstallDir\.env with the new key and re-run." }
-            default           { Stop-AndFail "Unexpected license state '$($status.kind)'. Run 'curl -s http://localhost:$port/api/license' for the full response." }
+            "no-key"          { $script:LicenseNote = "OpsBench needs your licence key: it asks for it when it opens. Paste the key you were emailed and press Activate. No key yet? Email $Support."; Note $script:LicenseNote }
+            "refused"         { $script:LicenseNote = "Your licence key was not accepted (keys from before this version no longer work). OpsBench asks for a key when it opens: paste the new key you were emailed and press Activate. No new key yet? Email $Support."; Note $script:LicenseNote }
+            "expired-grace"   { Warn "Your licence has expired. OpsBench keeps working for 3 more days; email $Support to renew." }
+            "expired-blocked" { Stop-AndFail "Your licence has expired. Email $Support to renew it, then paste the new key into OpsBench (or put it in $InstallDir\.env) and run the installer again." }
+            default           { Note "Unexpected license state '$($status.kind)' from http://127.0.0.1:$port/api/license"; Stop-AndFail "OpsBench answered in a way this installer does not know. Email $Support with the log file named below." }
         }
     }
     $publicHost = Get-EnvValue 'DEVOPS_LABS_PUBLIC_HOST'
     if ($publicHost -notmatch '^[A-Za-z0-9.-]+$') { $publicHost = $DefaultPublicHost }
     $script:FinalUrl = Get-PublicUrl $publicHost $port
+    Stop-Busy "[OK]"
 }
 
 # ---- the launcher ------------------------------------------------------------------------------
@@ -1530,7 +1724,7 @@ trap {
     continue
 }
 # docker compose reads the environment before .env; .env must be the only source.
-foreach ($n in @('DEVOPS_LABS_LICENSE_KEY', 'DEVOPS_LABS_PORT', 'DEVOPS_LABS_PUBLIC_HOST', 'DEVOPS_LABS_ALLOWED_HOSTS', 'DEVOPS_LABS_VERSION')) {
+foreach ($n in @('DEVOPS_LABS_LICENSE_KEY', 'DEVOPS_LABS_PORT', 'DEVOPS_LABS_PUBLIC_HOST', 'DEVOPS_LABS_ALLOWED_HOSTS', 'DEVOPS_LABS_VERSION', 'GHCR_TOKEN', 'GHCR_USER')) {
     [Environment]::SetEnvironmentVariable($n, $null, 'Process')
 }
 # Opened from a shortcut, PATH may not include the runtimes' tools yet (just after installing).
@@ -1753,7 +1947,7 @@ function New-OpsBenchShortcut ($path, $action, $description) {
     $ico = Join-Path $InstallDir "OpsBench.ico"
     if (Test-Path $ico) { $lnk.IconLocation = "$ico,0" }
     $lnk.Save()
-    Ok $path
+    Note "Shortcut: $path"
 }
 
 # The three shortcuts this installer makes. A folder Windows could not name (an empty path) is left out.
@@ -1774,7 +1968,7 @@ function Test-OurShortcut ($path) {
 }
 
 function Install-Launcher {
-    Say "Adding OpsBench to the Start menu and the Desktop"
+    Note "Adding OpsBench to the Start menu and the Desktop"
     try { Invoke-WebRequest -UseBasicParsing -Uri "$Raw/OpsBench.ico" -OutFile (Join-Path $InstallDir "OpsBench.ico") } catch { }
     Write-LauncherScript
     # Each shortcut on its own: Windows may refuse one folder (the Desktop under "controlled folder
@@ -1878,31 +2072,34 @@ function Enable-DockerDesktopStartAtLogin {
 }
 
 function Enable-StartAtLogin {
-    Say "Making OpsBench come back after a restart"
+    Note "Making OpsBench come back after a restart"
     if ($script:RuntimeKind -eq 'rancher') { Enable-RancherStartAtLogin } else { Enable-DockerDesktopStartAtLogin }
-    Ok $script:LoginReport
+    Note "After a restart: $($script:LoginReport)"
 }
 
+# The closing summary: at most four short lines. Everything else (why this address, the login item,
+# the folder, the copy of the progress, how to uninstall) goes to the install log.
 function Finish {
-    Show-Line ""
-    Say "Done. OpsBench is running at $($script:FinalUrl)"
-    Show-Line "    Address chosen: $($script:FinalUrl) ($($script:NameReason); $($script:PortReason))."
+    Note "Address chosen: $($script:FinalUrl) ($($script:NameReason); $($script:PortReason))."
     if ($script:FinalUrl -like '*opsbench.localhost*') {
-        Show-Line "    ($($script:FinalUrl -replace 'opsbench\.localhost', 'localhost') works too.)"
+        Note "($($script:FinalUrl -replace 'opsbench\.localhost', 'localhost') works too.)"
     }
-    Show-Line "    From now on: open OpsBench from the Start menu or the Desktop. It starts everything"
-    Show-Line "    and opens your browser. 'Stop OpsBench' in the Start menu stops it; your progress is kept."
+    Note "From now on: open OpsBench from the Start menu or the Desktop. It starts everything and opens your browser. 'Stop OpsBench' in the Start menu stops it; your progress is kept."
     if (-not $script:LoginReport) { $script:LoginReport = "Not changed. Open OpsBench from the Start menu after a restart." }
-    Show-Line "    After a restart: $($script:LoginReport)"
-    Show-Line "    OpsBench's folder: $InstallDir"
-    if ($script:BackupFile) { Show-Line "    A copy of your progress from before the clean-up: $($script:BackupFile)" }
-    if ($script:LicenseNote) { Show-Line "    Licence: $($script:LicenseNote)" }
-    Show-Line "    To remove OpsBench later, run in PowerShell:"
+    Note "After a restart: $($script:LoginReport)"
+    Note "OpsBench's folder: $InstallDir"
+    if ($script:BackupFile) { Note "A copy of your progress from before the clean-up: $($script:BackupFile)" }
+    if ($script:LicenseNote) { Note "Licence: $($script:LicenseNote)" }
     if ($InstallDir -eq $NewDefaultDir -or $InstallDir -eq $LegacyDir) {
-        Show-Line ("      " + $TlsPrefix + "`$env:DEVOPS_LABS_UNINSTALL = '1'; irm $Raw/install.ps1 | iex")
+        Note ("To remove OpsBench later, run in PowerShell: " + $TlsPrefix + "`$env:DEVOPS_LABS_UNINSTALL = '1'; irm $Raw/install.ps1 | iex")
     } else {
-        Show-Line ("      " + $TlsPrefix + "`$env:DEVOPS_LABS_HOME = $(Quote-Ps $InstallDir); `$env:DEVOPS_LABS_UNINSTALL = '1'; irm $Raw/install.ps1 | iex")
+        Note ("To remove OpsBench later, run in PowerShell: " + $TlsPrefix + "`$env:DEVOPS_LABS_HOME = $(Quote-Ps $InstallDir); `$env:DEVOPS_LABS_UNINSTALL = '1'; irm $Raw/install.ps1 | iex")
     }
+    Show-Line ""
+    Say "OpsBench is ready."
+    Show-Line "    Open it from the Start menu or the Desktop, or go to $($script:FinalUrl)"
+    if ($script:LicenseNote) { Show-Line "    OpsBench will ask for your licence key when it opens." }
+    Show-Line "    Install log: $($script:RunLog)"
     # Auto-open the URL unless the user opted out. On Windows, Start-Process
     # with a URL hands off to the default browser via the shell.
     if (-not $env:DEVOPS_LABS_NO_BROWSER) {
@@ -1936,12 +2133,12 @@ function Uninstall-OpsBench {
                     Ok "Stopped OpsBench and deleted its data."
                 } else {
                     docker compose down 2>&1 | Out-Null
-                    Ok "Stopped OpsBench (your progress is kept in Docker's volume devops-labs_data)."
+                    Note "The progress stays in the volume $DataVolume."; Ok "Stopped OpsBench. Your progress is kept."
                 }
             } finally { Pop-Location }
         } elseif (Test-Path (Join-Path $InstallDir "compose.yaml")) {
             # With the runtime down nothing can be stopped, and the container would come back with it.
-            Warn "Your container runtime (Docker Desktop or Rancher Desktop) is not running, so OpsBench's container could not be stopped and removed. Start the runtime and run this uninstall again to finish; nothing of your progress was deleted."
+            Warn "Docker Desktop or Rancher Desktop, which OpsBench runs on, is not running, so OpsBench itself could not be stopped and removed. Start it and run this uninstall again to finish; nothing of your progress was deleted."
         }
     } finally { $ErrorActionPreference = $savedPreference }
 
@@ -1990,7 +2187,7 @@ function Uninstall-OpsBench {
     } elseif (Test-Path $InstallDir) {
         Ok "Kept $InstallDir (your licence key and settings), so installing again picks up where you left off."
     }
-    Say "OpsBench is removed. Your container runtime (Docker Desktop or Rancher Desktop) was left installed."
+    Say "OpsBench is removed. Docker Desktop or Rancher Desktop, which it ran on, was left installed."
 }
 
 
@@ -2227,7 +2424,7 @@ function Invoke-SelfTest {
     Remove-TreeNoFollow $work
     Show-Line ""
     Show-Line "SELF-TEST RESULT: $($script:StCounts.pass) passed, $($script:StCounts.fail) failed, $($script:StCounts.skip) skipped"
-    Show-Line "The same lines are in $($script:RunLog). Please send that file (it holds no key or token)."
+    Show-Line "The same lines are in $($script:RunLog). Please send that file (it holds no licence key or access code)."
 }
 
 # ---- main --------------------------------------------------------------------------------------
@@ -2263,6 +2460,7 @@ function Invoke-OpsBenchInstall {
 
 # Shown on any failure: what went wrong, where the log is, where to get help.
 function Show-Failure ($err) {
+    Stop-Busy ""
     if (-not $script:FailMessage) {
         # Not one of the installer's own checks but a PowerShell error: the line it happened on is
         # what we need to fix it, so it is shown and logged.
@@ -2277,7 +2475,7 @@ function Show-Failure ($err) {
     Write-Host ""
     Show-Line "    The installer stopped before the end. A stop like this does not delete your saved progress."
     Show-Line "    What happened is written in this file: $($script:RunLog)"
-    Show-Line "    Need help? Email $Support and attach that file (it holds no licence key or token)."
+    Show-Line "    Need help? Email $Support and attach that file (it holds no licence key or access code)."
 }
 
 $script:RunFailed = $false

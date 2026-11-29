@@ -11,12 +11,20 @@
 #      volume) and offers: 1 upgrade and keep everything (the default), 2 clean up and install fresh
 #      keeping the progress, 3 remove everything and start over. Before any clean-up it saves a copy
 #      of the progress in <install folder>/backups/.
-#   3. Asks for the GitHub pull token and logs into ghcr.io.
+#   3. Asks for the GitHub pull token (the learner reads "access code") and logs into ghcr.io
+#      (step 5 keeps it in .env, for the app).
 #   4. Downloads compose.yaml and .env.example into ~/opsbench/ (an older install in ~/devops-labs
 #      that is upgraded stays there).
 #   5. Asks for your license key, writes .env, picks the port (80 if it can be used).
-#   6. Offers to add a friendly name (OPSBENCH_NAME below) to this computer (optional, needs your password once).
-#   7. Pulls images and starts the stack.
+#   6. Adds a friendly name (OPSBENCH_NAME below) to this computer: sudo asks for the computer
+#      password once when it needs it (the installer never sees the password); when that cannot be
+#      done it carries on with opsbench.localhost.
+#   7. Pulls the app's image and starts it. The app prepares the lab images itself, in the background
+#      (since v0.13.0); lab images already on this computer (an upgrade) are refreshed here, so the
+#      new app never runs old labs. The app signs in with the access code, which is kept in .env and
+#      handed to it by compose.yaml. Every lab image is pulled up front instead when the app could not
+#      sign in for them (no access code in .env, and the engine keeps its sign-in in a credential
+#      store) or with DEVOPS_LABS_PRELOAD_LABS=1 below.
 #   8. Confirms /api/license shows kind=licensed.
 #   9. Installs the OpsBench launcher (macOS: ~/Applications/OpsBench.app, Linux: an applications
 #      menu entry) and turns on "start at login" for the container runtime where that is safe.
@@ -32,7 +40,14 @@
 #     skip = fail if no runtime (don't install one).
 #   DEVOPS_LABS_AUTO_INSTALL=1  accept all "install this?" prompts as yes. With an older install
 #     found, it takes choice 1 (upgrade and keep everything); nothing is ever deleted unattended.
-#   DEVOPS_LABS_FRIENDLY_NAME=skip  never offer the hosts-file name.
+#   DEVOPS_LABS_FRIENDLY_NAME=skip  do not add the hosts-file name (unattended installs and tests):
+#     OpsBench opens at opsbench.localhost, and nothing about it is shown.
+#   DEVOPS_LABS_PRELOAD_LABS=1  also pull every lab image during the install (support, or a slow line
+#     you want done in one go). Without it the app is pulled, plus the lab images that are already
+#     here (an upgrade); the app fetches the rest itself.
+#
+# What the learner sees is kept short and plain (no tool names): the details of every step, the raw
+# output of the engine included, go to the install log (install.log in the install folder).
 #
 # Paths you can point somewhere else (used by the tests, which never touch the real ones):
 #   DEVOPS_LABS_HOME                 install folder (default ~/opsbench; an existing ~/devops-labs
@@ -191,10 +206,104 @@ log_line() {
     [ -n "$INSTALL_LOG" ] || return 0
     printf '%s %s\n' "$(date '+%H:%M:%S')" "$*" >> "$INSTALL_LOG" 2>/dev/null || true
 }
-say()  { log_line "==> $*"; printf '\033[1;36m==> %s\033[0m\n' "$*"; }
-ok()   { log_line "    ok $*"; printf '    \033[1;32m✓\033[0m %s\n' "$*"; }
-warn() { log_line "    !  $*"; printf '    \033[1;33m!\033[0m %s\n' "$*" >&2; }
-fail() { log_line "!!  $*"; printf '\033[1;31m!!  %s\033[0m\n' "$*" >&2; exit 1; }
+say()  { busy_end; log_line "==> $*"; printf '\033[1;36m==> %s\033[0m\n' "$*"; }
+ok()   { busy_end; log_line "    ok $*"; printf '    \033[1;32m✓\033[0m %s\n' "$*"; }
+warn() { busy_end; log_line "    !  $*"; printf '    \033[1;33m!\033[0m %s\n' "$*" >&2; }
+fail() { busy_end; log_line "!!  $*"; printf '\033[1;31m!!  %s\033[0m\n' "$*" >&2; exit 1; }
+# For the log only: the details a learner does not need on screen (versions, paths, ports, tool
+# names), kept for support.
+note() { log_line "    $*"; }
+
+# The licence key and the access code, as far as the installer knows them: the values in .env, the
+# ones carried over from an older install, and the access code typed at the question (PASTED_TOKEN).
+# Values shorter than 4 characters are left out (hiding them would blank ordinary text).
+PASTED_TOKEN=""
+# The access code docker login accepted in this run; write_env saves it in .env (issue #92).
+ACCEPTED_TOKEN=""
+known_secrets() {
+    local s
+    for s in "$PASTED_TOKEN" "${GHCR_TOKEN:-}" "${DEVOPS_LABS_LICENSE_KEY:-}" "${CARRY_TOKEN:-}" "${CARRY_KEY:-}" \
+        "$(env_get GHCR_TOKEN 2>/dev/null || true)" "$(env_get DEVOPS_LABS_LICENSE_KEY 2>/dev/null || true)"; do
+        [ "${#s}" -ge 4 ] && printf '%s\n' "$s"
+    done
+    return 0
+}
+
+# Copies stdin to the install log with every known secret replaced by [hidden]. The engine can repeat
+# a line of .env in an error message (a line it cannot read, for example), and the app's own log is
+# copied in when it does not start; the log must stay safe to send to support.
+log_stream() {
+    local line s secrets
+    secrets=$(known_secrets)
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [ -n "$secrets" ]; then
+            while IFS= read -r s; do
+                [ -n "$s" ] && line="${line//"$s"/[hidden]}"
+            done <<EOF
+$secrets
+EOF
+        fi
+        printf '%s\n' "$line"
+    done >> "$INSTALL_LOG" 2>/dev/null
+    return 0
+}
+
+# Run a command with all its output in the install log (never on screen), the licence key and the
+# access code blanked out should the engine repeat them. Used for the engine's own output, which
+# names images and counts megabytes. Returns the command's own exit code.
+to_log() {
+    local rc=0
+    if [ -n "$INSTALL_LOG" ]; then
+        log_line "    \$ $*"
+        "$@" 2>&1 | log_stream || rc="${PIPESTATUS[0]}"
+    else
+        "$@" > /dev/null 2>&1 || rc=$?
+    fi
+    return "$rc"
+}
+
+# One plain line with a small spinner while a long step runs (on a terminal; elsewhere the line is
+# printed once). busy_end finishes the line with a tick, or with nothing when a message interrupts it.
+BUSY_PID=""
+BUSY_TEXT=""
+busy_start() {
+    busy_end
+    BUSY_TEXT="$1"
+    log_line "==> $1"
+    if [ -t 1 ]; then
+        printf '\033[1;36m==> %s\033[0m ' "$1"
+        (
+            trap 'exit 0' TERM
+            # $$ is the installer itself: the spinner ends with it, however it ended.
+            while kill -0 "$$" 2>/dev/null; do
+                for c in '|' '/' '-' "\\"; do
+                    printf '%s\b' "$c" 2>/dev/null || exit 0
+                    sleep 0.2
+                done
+            done
+        ) &
+        BUSY_PID=$!
+    else
+        printf '\033[1;36m==> %s\033[0m\n' "$1"
+    fi
+}
+busy_end() {
+    local mark="${1:-}"
+    [ -n "$BUSY_TEXT" ] || return 0
+    if [ -n "$BUSY_PID" ]; then
+        kill "$BUSY_PID" 2>/dev/null || true
+        wait "$BUSY_PID" 2>/dev/null || true
+        BUSY_PID=""
+        if [ -n "$mark" ]; then
+            printf ' \b\033[1;32m%s\033[0m\n' "$mark"
+        else
+            printf ' \n'
+        fi
+    elif [ -n "$mark" ]; then
+        printf '    \033[1;32m%s\033[0m\n' "$mark"
+    fi
+    BUSY_TEXT=""
+}
 
 start_install_log() {
     local dir="${TMPDIR:-/tmp}"
@@ -213,12 +322,13 @@ start_install_log() {
 # one), the learner is told where the log is and where to get help.
 on_install_exit() {
     local code="$1"
+    busy_end
     [ "$code" = 0 ] && return 0
     log_line "stopped with exit code $code"
     [ -n "$INSTALL_LOG" ] || return 0
     printf '\n    The installer stopped before the end (exit code %s).\n' "$code" >&2
     printf '    What happened is written in this file: %s\n' "$INSTALL_LOG" >&2
-    printf '    Need help? Email %s and attach that file (it holds no licence key or token).\n' "$SUPPORT" >&2
+    printf '    Need help? Email %s and attach that file (it holds no licence key or access code).\n' "$SUPPORT" >&2
 }
 
 # Once the install folder exists, the log lives there (install.log; an earlier run's is kept as
@@ -250,6 +360,7 @@ can_prompt() {
 # Read a value from the user, hidden ($1="hidden") or visible, into
 # the variable named by $2. Reads from stdin if it's a terminal, otherwise
 # from /dev/tty so `curl | bash` can still prompt.
+# shellcheck disable=SC2229 # read fills the variable whose NAME is in $varname, on purpose
 prompt() {
     local mode="$1" varname="$2" message="$3"
     if [ -t 0 ]; then
@@ -331,10 +442,10 @@ wait_for_runtime_daemon() {
     case "$os" in
         macos)
             if [ "$runtime" = "rancher" ] && [ -d "/Applications/Rancher Desktop.app" ]; then
-                warn "Rancher Desktop isn't running. Launching (first boot can take 3-6 minutes)..."
+                warn "Starting Rancher Desktop, which OpsBench runs on (the first start can take 3 to 6 minutes)..."
                 open -a "Rancher Desktop" >/dev/null 2>&1 || true
             elif [ -d "/Applications/Docker.app" ]; then
-                warn "Docker Desktop isn't running. Launching (first start ~60s)..."
+                warn "Starting Docker Desktop, which OpsBench runs on (the first start takes about a minute)..."
                 open -a Docker >/dev/null 2>&1 || true
             else
                 warn "No container runtime app found in /Applications. Install Rancher Desktop (https://rancherdesktop.io/) or Docker Desktop and re-run."
@@ -647,27 +758,27 @@ ensure_container_runtime() {
         docker-running)
             local v
             v=$(docker version --format '{{.Client.Version}}' 2>/dev/null || echo "unknown")
-            ok "Container runtime: Docker ($v)"
+            note "Container runtime: Docker ($v)"
             RUNTIME_KIND=docker
             ;;
         rancher-running)
             local v
             v=$(docker version --format '{{.Client.Version}}' 2>/dev/null || echo "unknown")
-            ok "Container runtime: Rancher Desktop (docker $v)"
+            note "Container runtime: Rancher Desktop (docker $v)"
             RUNTIME_KIND=rancher
             ;;
         docker-installed)
-            warn "Docker is installed but the daemon isn't running."
+            note "Docker is installed but the daemon isn't running."
             wait_for_runtime_daemon "$os" docker \
-                || fail "Docker daemon didn't come up in time. Open Docker Desktop, wait for the whale to steady, and re-run."
-            ok "Docker daemon: running"
+                || fail "Docker Desktop did not start in time. Open Docker Desktop, wait until it says it is running, and run the installer again."
+            note "Docker daemon: running"
             RUNTIME_KIND=docker
             ;;
         rancher-installed)
-            warn "Rancher Desktop is installed but the daemon isn't running."
+            note "Rancher Desktop is installed but the daemon isn't running."
             wait_for_runtime_daemon "$os" rancher \
-                || fail "Rancher Desktop didn't come up in time. Open it, wait for 'Running', and re-run."
-            ok "Rancher Desktop daemon: running"
+                || fail "Rancher Desktop did not start in time. Open it, wait until it says 'Running', and run the installer again."
+            note "Rancher Desktop daemon: running"
             RUNTIME_KIND=rancher
             ;;
         none)
@@ -692,36 +803,36 @@ ensure_container_runtime() {
 }
 
 check_prereqs() {
-    say "Checking prerequisites"
+    say "Checking this computer"
 
     # OS
     local os
     os=$(detect_os)
-    ok "OS: $os"
-    [ "$os" = "unknown" ] && warn "Unknown OS. Carrying on, but ymmv."
+    note "OS: $os"
+    [ "$os" = "unknown" ] && warn "This system is not one OpsBench knows. Carrying on."
 
     # Container runtime (detects Docker / Rancher Desktop; offers to install
     # Rancher Desktop if nothing's there yet).
     ensure_container_runtime "$os"
 
     # Compose v2 (shipped with both Docker Desktop and Rancher Desktop)
-    docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 is required. Update your runtime (Docker Desktop or Rancher Desktop both bundle it) or install the compose plugin on Linux: https://docs.docker.com/compose/install/"
+    docker compose version >/dev/null 2>&1 || fail "OpsBench cannot start here: the engine it runs on is too old (Docker Compose v2 is missing). Update Docker Desktop or Rancher Desktop (both include it), or on Linux install the compose plugin: https://docs.docker.com/compose/install/"
     local compose_version
     compose_version=$(docker compose version --short)
-    ok "Docker Compose: $compose_version"
+    note "Docker Compose: $compose_version"
 
     # Script dependencies
     command -v curl >/dev/null || fail "curl is required. Install it from your package manager."
-    ok "curl: present"
+    note "curl: present"
 
     # Disk space
     local disk_gb
     disk_gb=$(free_disk_gb)
     if [ -n "$disk_gb" ] && [ "$disk_gb" -gt 0 ]; then
         if [ "$disk_gb" -lt "$MIN_DISK_GB" ]; then
-            warn "Only ${disk_gb}G free. Recommend at least ${MIN_DISK_GB}G. Install may still fit."
+            warn "Only ${disk_gb} GB of free space. OpsBench needs about ${MIN_DISK_GB} GB; it may still fit."
         else
-            ok "Disk: ${disk_gb}G free (need ~${MIN_DISK_GB}G)"
+            note "Disk: ${disk_gb}G free (need ~${MIN_DISK_GB}G)"
         fi
     fi
 
@@ -730,65 +841,116 @@ check_prereqs() {
     ram_gb=$(total_ram_gb)
     if [ -n "$ram_gb" ] && [ "$ram_gb" -gt 0 ]; then
         if [ "$ram_gb" -lt "$MIN_RAM_GB" ]; then
-            warn "${ram_gb}G total RAM. Recommend at least ${MIN_RAM_GB}G. Labs may feel sluggish."
+            warn "This computer has ${ram_gb} GB of memory. OpsBench works best with ${MIN_RAM_GB} GB or more; labs may feel slow."
         else
-            ok "RAM: ${ram_gb}G (need ~${MIN_RAM_GB}G)"
+            note "RAM: ${ram_gb}G (need ~${MIN_RAM_GB}G)"
         fi
     fi
 
     # Docker socket (needed because the API spawns lab containers through it)
     local sock="/var/run/docker.sock"
     if [ "$os" = "windows" ]; then
-        ok "Docker socket: Docker Desktop handles the socket on Windows."
+        note "Docker socket: Docker Desktop handles the socket on Windows."
     elif [ -S "$sock" ] || [ -e "$sock" ]; then
-        ok "Docker socket: $sock present"
+        note "Docker socket: $sock present"
     else
-        warn "No $sock. If labs can't start later, check your Docker Desktop setting 'Allow default Docker socket to be used'."
+        note "No $sock. If labs can't start later, check your Docker Desktop setting 'Allow default Docker socket to be used'."
     fi
+    ok "Ready"
 }
 
+# Sign in to ghcr.io with the token in $1 (passed on stdin, never on a command line). The engine's own
+# messages go to the log only, with the token blanked out should they ever repeat it.
+# When it fails, SIGNIN_PROBLEM says why, so the learner is not sent looking for a new access code
+# when the connection is down: refused (the code), network, or other (the engine itself). The same
+# words install.ps1 looks for.
+SIGNIN_PROBLEM=""
+ghcr_signin() {
+    local out rc=0 line
+    SIGNIN_PROBLEM=""
+    out=$(printf '%s\n' "$1" | docker login ghcr.io -u "$GHCR_USER" --password-stdin 2>&1) || rc=$?
+    while IFS= read -r line; do
+        [ -n "$line" ] && note "docker login: ${line//"$1"/[hidden]}"
+    done <<EOF
+$out
+EOF
+    if [ "$rc" != 0 ]; then
+        if printf '%s' "$out" | grep -Eiq 'docker daemon|docker\.sock|dockerDesktop'; then
+            SIGNIN_PROBLEM=other
+        elif printf '%s' "$out" | grep -Eiq 'unauthorized|denied|forbidden|(^|[^0-9])40[13]([^0-9]|$)|incorrect username or password|bad credentials|authentication required'; then
+            SIGNIN_PROBLEM=refused
+        elif printf '%s' "$out" | grep -Eiq 'no such host|dial tcp|i/o timeout|timed out|timeout|connection refused|connection reset|tls handshake|proxyconnect|network is unreachable|could not resolve|lookup '; then
+            SIGNIN_PROBLEM=network
+        else
+            # Words this installer does not know: handled as before, as a code that was not accepted
+            # (a saved code is asked for again).
+            SIGNIN_PROBLEM=refused
+        fi
+        note "Signing in failed ($SIGNIN_PROBLEM)."
+    fi
+    return "$rc"
+}
+
+# Stops the install when signing in failed for a reason that is not the access code.
+fail_unless_code_refused() {
+    case "$SIGNIN_PROBLEM" in
+        network) fail "OpsBench's servers could not be reached: there is no internet connection, or a firewall, proxy or VPN blocks them. Check the connection and run the installer again." ;;
+        other) fail "Signing in did not work, and it does not look like the access code. Check that Docker Desktop or Rancher Desktop is running, then run the installer again. If it keeps happening, email $SUPPORT and attach the install log." ;;
+    esac
+}
+
+# The learner reads "access code" for the pull token (issue #83): it is the second value in the
+# welcome email. The log names it for support.
 ghcr_login() {
-    say "Signing in to ghcr.io (so Docker can pull private images)"
+    say "Setting up OpsBench"
     local tok saved=0
     if [ -n "${GHCR_TOKEN:-}" ]; then
         tok="$GHCR_TOKEN"
         saved=1
-        echo "    (using GHCR_TOKEN from $INSTALL_DIR/.env or the environment)"
+        note "(using GHCR_TOKEN from $INSTALL_DIR/.env or the environment)"
     elif can_prompt; then
-        prompt hidden tok "    Paste the pull token you were emailed (github_pat_...): "
+        prompt hidden tok "    Paste the access code you were emailed (it is not shown as you type): "
+        PASTED_TOKEN="$tok"
     else
-        fail "GHCR_TOKEN is not set and no interactive terminal is available (not a TTY and no /dev/tty). Create $INSTALL_DIR/.env with GHCR_TOKEN=... and re-run."
+        fail "The access code from your email is needed, and there is no terminal to ask for it. Put it in $INSTALL_DIR/.env as GHCR_TOKEN=... and run the installer again."
     fi
-    [ -n "$tok" ] || fail "Token is empty. Re-run and paste the token when prompted, or add it to $INSTALL_DIR/.env."
-    if ! echo "$tok" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null; then
+    [ -n "$tok" ] || fail "No access code was pasted. Run the installer again and paste the access code from your email when asked (or put it in $INSTALL_DIR/.env as GHCR_TOKEN=...)."
+    note "Signing in to ghcr.io as $GHCR_USER"
+    if ! ghcr_signin "$tok"; then
+        fail_unless_code_refused
         # A saved token (pull tokens are replaced every 90 days, and a reinstall copies the old one
         # over) must not lock the learner out: ask for the new one, and keep it where the old one was.
         if [ "$saved" = 1 ] && can_prompt; then
-            warn "The saved pull token was not accepted; it has probably expired."
-            prompt hidden tok "    Paste the newest pull token you were emailed (github_pat_...): "
-            [ -n "$tok" ] || fail "Token is empty. Re-run and paste the token when prompted, or put it after GHCR_TOKEN= in $INSTALL_DIR/.env."
-            echo "$tok" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null \
-                || fail "Login failed. The token may be wrong, expired, or missing read:packages. Email $SUPPORT."
+            warn "The saved access code was not accepted; it has probably expired."
+            prompt hidden tok "    Paste the newest access code you were emailed: "
+            PASTED_TOKEN="$tok"
+            [ -n "$tok" ] || fail "No access code was pasted. Run the installer again and paste the newest access code from your email, or put it after GHCR_TOKEN= in $INSTALL_DIR/.env."
+            if ! ghcr_signin "$tok"; then
+                fail_unless_code_refused
+                fail "The access code was not accepted. It may be mistyped or expired: paste the newest one from your email, or email $SUPPORT."
+            fi
             if [ -n "$(env_get GHCR_TOKEN)" ]; then
                 env_set GHCR_TOKEN "$tok"
             fi
         else
-            fail "Login failed. The token may be wrong, expired, or missing read:packages. If $INSTALL_DIR/.env has an old GHCR_TOKEN= line, put the newest token there. Email $SUPPORT."
+            fail "The access code was not accepted. It may be mistyped or expired: paste the newest one from your email. If $INSTALL_DIR/.env has an old GHCR_TOKEN= line, put the newest code there. Or email $SUPPORT."
         fi
     fi
-    ok "Signed in to ghcr.io as $GHCR_USER"
+    note "Signed in to ghcr.io as $GHCR_USER"
+    ACCEPTED_TOKEN="$tok"
+    [ "$saved" = 1 ] || ok "Access code accepted"
 }
 
 fetch_files() {
-    say "Setting up $INSTALL_DIR"
+    note "Setting up $INSTALL_DIR"
     mkdir -p "$INSTALL_DIR"
     move_install_log
     curl -fsSL "$RAW/compose.yaml"    -o "$INSTALL_DIR/compose.yaml" \
-        || fail "Could not download $RAW/compose.yaml. Check the internet connection and run the installer again."
+        || { note "Could not download $RAW/compose.yaml"; fail "OpsBench's setup files could not be fetched. Check the internet connection and run the installer again."; }
     curl -fsSL "$RAW/.env.example"    -o "$INSTALL_DIR/.env.example" \
-        || fail "Could not download $RAW/.env.example. Check the internet connection and run the installer again."
-    ok "compose.yaml and .env.example in place"
-    ok "This install's log: $INSTALL_LOG"
+        || { note "Could not download $RAW/.env.example"; fail "OpsBench's setup files could not be fetched. Check the internet connection and run the installer again."; }
+    note "compose.yaml and .env.example in place"
+    note "This install's log: $INSTALL_LOG"
 }
 
 # ---- small helpers: .env, the state file, timeouts, addresses ---------------------------------
@@ -808,8 +970,15 @@ env_get_file() {
 env_set() {
     local key="$1" value="$2" file="$INSTALL_DIR/.env" tmp
     mkdir -p "$INSTALL_DIR"
-    # A new .env is private from its first byte: it holds the licence key.
+    # .env holds the licence key and the access code. It is never written through a link (the values
+    # would land in whatever file the link names, with that file's permissions).
+    if [ -L "$file" ]; then
+        fail "$file is a link to another file. OpsBench keeps your licence key and access code in a real file there. Remove the link and run the installer again."
+    fi
+    # A new .env is private from its first byte, and an older one that others could read is made
+    # private before anything is written to it.
     [ -f "$file" ] || (umask 077; : > "$file")
+    chmod 600 "$file" 2>/dev/null || true
     tmp=$(mktemp "${TMPDIR:-/tmp}/opsbench-env.XXXXXX")
     KEY="$key" VALUE="$value" awk 'BEGIN { k = ENVIRON["KEY"]; v = ENVIRON["VALUE"]; done = 0 }
         index($0, k "=") == 1 { if (!done) { print k "=" v; done = 1 }; next }
@@ -941,7 +1110,8 @@ EOF
         case "$config_image" in
             "$IMAGE_PREFIX"*) ;;
             *)
-                warn "A container in the Docker project $COMPOSE_PROJECT runs another image ($config_image), so it is not OpsBench's; it is left alone."
+                note "A container in the Docker project $COMPOSE_PROJECT runs another image ($config_image): left alone."
+                warn "Something on this computer uses OpsBench's name but is not OpsBench's; it is left alone."
                 continue
                 ;;
         esac
@@ -998,7 +1168,8 @@ clean_target() { printf '%s' "${HOME_OVERRIDE:-$NEW_DEFAULT_DIR}"; }
 confirm_wipe() {
     local ans
     echo
-    warn "Choice 3 deletes, for good, your progress in every lesson and the licence state saved in the app (everything OpsBench keeps in Docker's volume $DATA_VOLUME). A copy is saved first in $(clean_target)/backups."
+    note "Choice 3 deletes the volume $DATA_VOLUME."
+    warn "Choice 3 deletes, for good, your progress in every lesson and the licence state saved in the app. A copy is saved first in $(clean_target)/backups."
     ask_line ans "    To delete them, type DELETE. To keep them, press Enter: "
     [ "$ans" = DELETE ]
 }
@@ -1017,7 +1188,8 @@ choose_reinstall_mode() {
     fi
     [ -n "$OLD_DIR" ] && echo "    Its folder: $OLD_DIR"
     [ -n "$OLD_DIR_GONE" ] && echo "    It was installed from $OLD_DIR_GONE, which is no longer there. That is fine."
-    [ "$HAS_VOLUME" = 1 ] && echo "    Your progress is saved inside Docker (the volume $DATA_VOLUME), not in a folder."
+    [ "$HAS_VOLUME" = 1 ] && note "The volume $DATA_VOLUME is there."
+    [ "$HAS_VOLUME" = 1 ] && echo "    Your progress is kept by OpsBench itself, not in a folder."
     echo
     echo "    What would you like to do?"
     echo "      1) Upgrade and keep everything (recommended)"
@@ -1089,11 +1261,11 @@ write_carry_over() {
     local kv
     if [ -n "$CARRY_KEY" ] && [ -z "$(env_get DEVOPS_LABS_LICENSE_KEY)" ]; then
         env_set DEVOPS_LABS_LICENSE_KEY "$CARRY_KEY"
-        ok "Copied your licence key from the old install's settings (if it is an old key, OpsBench asks for a new one when it opens)."
+        note "Copied the licence key from the old install's .env."
     fi
     if [ -n "$CARRY_TOKEN" ] && [ -z "$(env_get GHCR_TOKEN)" ] && [ -z "${GHCR_TOKEN:-}" ]; then
         env_set GHCR_TOKEN "$CARRY_TOKEN"
-        ok "Copied your pull token from the old install's settings."
+        note "Copied GHCR_TOKEN from the old install's .env."
     fi
     [ -f "$INSTALL_DIR/.env" ] && chmod 600 "$INSTALL_DIR/.env" 2>/dev/null
     for kv in $CARRY_STATE; do
@@ -1124,14 +1296,16 @@ backup_image() {
 # by a throwaway container that mounts the volume read-only and has no network. Fails (and leaves
 # nothing behind) unless the copy is complete and readable.
 backup_progress() {
-    local target="$1" image dir file err made_target=0 made_dir=0
+    local target="$1" image dir file err line made_target=0 made_dir=0
     if [ "$HAS_VOLUME" != 1 ]; then
-        ok "There is no saved progress to copy (no volume $DATA_VOLUME)."
+        note "No volume $DATA_VOLUME, so no copy to make."
+        ok "There is no saved progress to copy."
         return 0
     fi
     say "Saving a copy of your progress before anything is removed"
     if ! image=$(backup_image); then
-        warn "No OpsBench image is on this computer to make the copy with."
+        note "No OpsBench image is on this computer to make the copy with (the copy never fetches one)."
+        warn "OpsBench has nothing on this computer to make the copy with."
         return 1
     fi
     [ -d "$target" ] || made_target=1
@@ -1149,7 +1323,10 @@ backup_progress() {
         ok "Saved a copy of your progress: $file (only you can read it)."
         return 0
     fi
-    [ -s "$err" ] && tail -n 5 "$err" | sed 's/^/        /' >&2
+    if [ -s "$err" ]; then
+        note "The copy failed:"
+        while IFS= read -r line; do note "    $line"; done < "$err"
+    fi
     rm -f "$file" "$err"
     [ "$made_dir" = 1 ] && rmdir "$dir" 2>/dev/null
     [ "$made_target" = 1 ] && rmdir "$target" 2>/dev/null
@@ -1232,7 +1409,7 @@ remove_old_login_item() {
         esac
         if [ -f "$a" ] && grep -q "$LOGIN_AGENT_LABEL" "$a" 2>/dev/null; then
             rm -f "$a"
-            ok "Removed the old login item $a."
+            note "Removed the old login item $a."
         fi
     done
 }
@@ -1269,7 +1446,7 @@ remove_own_labs() {
     if [ -n "$ids" ]; then
         # shellcheck disable=SC2086 # one id per word, on purpose
         with_timeout 300 docker rm -f $ids >/dev/null 2>&1 || true
-        ok "Removed $(printf '%s\n' "$ids" | wc -l | tr -d ' ') old lab container(s)."
+        note "Removed $(printf '%s\n' "$ids" | wc -l | tr -d ' ') old lab container(s)."
     fi
     [ "${1:-}" = networks ] || return 0
     nets=$(docker_quiet 30 network ls -q --filter "label=$LAB_LABEL" --filter "label=$INSTALL_LABEL=$OLD_INSTALL_ID")
@@ -1287,9 +1464,11 @@ clean_old_install() {
     if [ -n "$OLD_CONTAINERS" ]; then
         # shellcheck disable=SC2086 # one id per word, on purpose
         if with_timeout 180 docker rm -f $OLD_CONTAINERS >/dev/null 2>&1; then
-            ok "Stopped and removed the old OpsBench app container."
+            note "Removed the old app container(s): $OLD_CONTAINERS"
+            ok "Stopped the old OpsBench."
         else
-            warn "The old OpsBench app container could not be removed; the new install replaces it."
+            note "docker rm -f $OLD_CONTAINERS failed"
+            warn "The old OpsBench could not be stopped; the new one replaces it."
         fi
     fi
     if [ "$REINSTALL_MODE" = wipe ]; then
@@ -1315,13 +1494,16 @@ delete_data_volume() {
         return 0
     fi
     if [ -z "$BACKUP_FILE" ] || [ ! -s "$BACKUP_FILE" ]; then
-        warn "There is no safety copy of your progress, so the volume $DATA_VOLUME was not deleted."
+        note "No safety copy: the volume $DATA_VOLUME was not deleted."
+        warn "There is no safety copy of your progress, so your old progress was not deleted."
         return 0
     fi
     if with_timeout 120 docker volume rm "$DATA_VOLUME" >/dev/null 2>&1; then
-        ok "Deleted your old progress (the volume $DATA_VOLUME).${BACKUP_FILE:+ A copy is in $BACKUP_FILE.}"
+        note "Deleted the volume $DATA_VOLUME."
+        ok "Deleted your old progress.${BACKUP_FILE:+ A copy is in $BACKUP_FILE.}"
     else
-        warn "The volume $DATA_VOLUME could not be deleted (a container still uses it), so your old progress stays."
+        note "docker volume rm $DATA_VOLUME failed (a container still uses it)."
+        warn "Your old progress could not be deleted (it is still in use), so it stays."
     fi
 }
 
@@ -1341,7 +1523,8 @@ apply_reinstall_mode() {
             [ -n "$from" ] && [ "$from" != "$target" ] && read_carry_over "$from"
             use_install_dir "$target"
             write_carry_over
-            ok "Upgrading OpsBench in $INSTALL_DIR. Your progress is kept."
+            note "Upgrading in $INSTALL_DIR"
+            ok "Upgrading OpsBench. Your progress is kept."
             ;;
         clean|wipe)
             target=$(clean_target)
@@ -1352,10 +1535,11 @@ apply_reinstall_mode() {
             [ "$REINSTALL_MODE" = wipe ] && delete_data_volume
             use_install_dir "$target" reset
             write_carry_over
+            note "Installing fresh in $INSTALL_DIR"
             if [ "$REINSTALL_MODE" = wipe ]; then
-                ok "Installing fresh in $INSTALL_DIR."
+                ok "Installing fresh."
             else
-                ok "Installing fresh in $INSTALL_DIR. Your progress is kept (it is in Docker's volume $DATA_VOLUME)."
+                ok "Installing fresh. Your progress is kept."
             fi
             ;;
     esac
@@ -1384,7 +1568,7 @@ remove_unused_opsbench_images() {
         repos="$repos $repo"
     done
     if [ -z "$keep" ]; then
-        warn "Could not tell which images the new version uses, so no old image was removed."
+        note "Could not tell which images the new version uses, so no old image was removed."
         return 0
     fi
     list=$(opsbench_images)
@@ -1404,7 +1588,7 @@ remove_unused_opsbench_images() {
     done <<EOF
 $list
 EOF
-    [ "$removed" -gt 0 ] && ok "Removed $removed old OpsBench image(s) the new version does not use."
+    [ "$removed" -gt 0 ] && note "Removed $removed old OpsBench image(s) the new version does not use."
     return 0
 }
 
@@ -1441,7 +1625,7 @@ choose_port() {
             [ "$(env_get DEVOPS_LABS_PORT)" = "$port" ] || env_set DEVOPS_LABS_PORT "$port"
             PORT_PLAN=keep
             PORT_REASON="port $port is the one this install already uses"
-            ok "Keeping port $port from .env."
+            note "Keeping port $port from .env."
             return 0
             ;;
     esac
@@ -1452,7 +1636,7 @@ choose_port() {
         env_set DEVOPS_LABS_PORT "$port"
         PORT_PLAN=keep
         PORT_REASON="port $port is the one this install already uses"
-        ok "Keeping port $port, which OpsBench already runs on."
+        note "Keeping port $port, which OpsBench already runs on."
         return 0
     fi
     if port_in_use 80; then
@@ -1460,32 +1644,42 @@ choose_port() {
             || fail "No free port from $FALLBACK_PORT on. Set DEVOPS_LABS_PORT=<free port> in $INSTALL_DIR/.env and re-run."
         PORT_PLAN=fallback
         PORT_REASON="port 80 is used by another program on this computer, so OpsBench uses port $port"
-        ok "Port 80 is used by another program (left alone). OpsBench will use port $port."
+        note "Port 80 is used by another program (left alone). OpsBench will use port $port."
     else
         port=80
         PORT_PLAN=try80
-        ok "Port 80 looks free. OpsBench will try it first, so the address needs no port number."
+        note "Port 80 looks free. OpsBench will try it first, so the address needs no port number."
     fi
     env_set DEVOPS_LABS_PORT "$port"
 }
 
 write_env() {
     local env_file="$INSTALL_DIR/.env"
-    say "Writing $env_file"
+    note "Writing $env_file"
     mkdir -p "$INSTALL_DIR"
     if [ -f "$env_file" ] && grep -q "^DEVOPS_LABS_LICENSE_KEY=.." "$env_file"; then
-        ok "An existing .env already has a license key; keeping it. Delete it to redo."
+        note "An existing .env already has a license key; keeping it. Delete it to redo."
     else
         local key
         if [ -n "${DEVOPS_LABS_LICENSE_KEY:-}" ]; then
             key="$DEVOPS_LABS_LICENSE_KEY"
         elif can_prompt; then
-            prompt visible key "    License key you were emailed (eyJ...): "
+            prompt visible key "    Paste the licence key you were emailed (it starts with eyJ): "
         else
-            fail "DEVOPS_LABS_LICENSE_KEY is not set and no interactive terminal is available. Add it to $INSTALL_DIR/.env and re-run."
+            fail "Your licence key is needed, and there is no terminal to ask for it. Put it in $INSTALL_DIR/.env as DEVOPS_LABS_LICENSE_KEY=... and run the installer again."
         fi
         env_set DEVOPS_LABS_LICENSE_KEY "$key"
-        ok "License key saved in .env."
+        note "License key saved in .env."
+        if [ -n "$key" ]; then
+            ok "Licence key saved"
+        fi
+    fi
+    # The access code that was just accepted is kept in .env too (issue #92): compose.yaml hands it
+    # to the app, which signs in with it to prepare the labs itself, whatever the engine keeps its
+    # own sign-in in. A pasted code used to be kept by the engine only, so the app could not use it.
+    if [ -n "$ACCEPTED_TOKEN" ] && [ "$(env_get GHCR_TOKEN)" != "$ACCEPTED_TOKEN" ]; then
+        env_set GHCR_TOKEN "$ACCEPTED_TOKEN"
+        note "Access code saved in .env."
     fi
     chmod 600 "$env_file" 2>/dev/null || true  # chmod no-op on Windows FS; ignore.
     choose_port
@@ -1558,22 +1752,39 @@ fi
 EOS
 )
 
-# $1 = add|remove, $2 = 1 to go through sudo, $3 = 1 for sudo without asking (fails if it would ask).
+# The hosts-file edit itself, for a caller that already has the rights to write the file (root, a
+# packaged installer that runs as administrator, or a test file that can be written). It never asks
+# for anything. $1 = add|remove.
+hosts_edit_with_rights() {
+    /bin/sh -c "$HOSTS_EDIT_SCRIPT" opsbench-hosts "$1" "$HOSTS_FILE" "$(hosts_line)" "$HOSTS_MARKER"
+}
+
+# Gets the rights (sudo) and runs the same edit as root. $1 = add|remove, $2 = 1 to go through sudo
+# (0 = hosts_edit_with_rights), $3 = 1 for sudo without asking (fails if it would ask), $4 = the
+# words sudo asks for the password with.
+#
+# sudo asks for the password ITSELF, on the terminal: the installer never reads, holds or passes on
+# the computer password (no variable, no pipe, nothing a trace or a process list could show). That
+# also keeps what sudo already does well: Touch ID where it is set up, its own three tries and its
+# delay after a wrong one, its time limit, and the rules of the system's sudoers policy. sudo's
+# stdin is /dev/null, so under `curl | bash` it can never read the rest of the script as an answer.
+SUDO_ASK_INSTALL="    Enter your computer password to finish setting up OpsBench (it is not shown as you type): "
+SUDO_ASK_REMOVE="    Your password for this computer (it is not shown as you type): "
 hosts_edit() {
-    local mode="$1" use_sudo="$2" nonint="${3:-0}"
+    local mode="$1" use_sudo="$2" nonint="${3:-0}" ask="${4:-$SUDO_ASK_REMOVE}"
+    if [ "$use_sudo" != 1 ]; then
+        hosts_edit_with_rights "$mode"
+        return
+    fi
     # Administrator rights are for the system hosts file only, never for a path from the environment.
-    if [ "$use_sudo" = 1 ] && [ "$HOSTS_FILE" != "$SYSTEM_HOSTS_FILE" ]; then
+    if [ "$HOSTS_FILE" != "$SYSTEM_HOSTS_FILE" ]; then
         return 1
     fi
-    if [ "$use_sudo" = 1 ]; then
-        if [ "$nonint" = 1 ]; then
-            sudo -n /bin/sh -c "$HOSTS_EDIT_SCRIPT" opsbench-hosts "$mode" "$HOSTS_FILE" "$(hosts_line)" "$HOSTS_MARKER"
-        else
-            sudo -p "    Your password for this computer (it is not shown as you type): " \
-                /bin/sh -c "$HOSTS_EDIT_SCRIPT" opsbench-hosts "$mode" "$HOSTS_FILE" "$(hosts_line)" "$HOSTS_MARKER"
-        fi
+    if [ "$nonint" = 1 ]; then
+        sudo -n /bin/sh -c "$HOSTS_EDIT_SCRIPT" opsbench-hosts "$mode" "$HOSTS_FILE" "$(hosts_line)" "$HOSTS_MARKER" </dev/null
     else
-        /bin/sh -c "$HOSTS_EDIT_SCRIPT" opsbench-hosts "$mode" "$HOSTS_FILE" "$(hosts_line)" "$HOSTS_MARKER"
+        sudo -p "$ask" \
+            /bin/sh -c "$HOSTS_EDIT_SCRIPT" opsbench-hosts "$mode" "$HOSTS_FILE" "$(hosts_line)" "$HOSTS_MARKER" </dev/null
     fi
 }
 
@@ -1627,30 +1838,36 @@ use_friendly_name() {
     [ "$(env_get DEVOPS_LABS_PUBLIC_HOST)" = "$OPSBENCH_NAME" ] || env_set DEVOPS_LABS_PUBLIC_HOST "$OPSBENCH_NAME"
     state_add PUBLIC_HOST "$OPSBENCH_NAME"
     NAME_REASON="$1"
-    ok "OpsBench opens at the name $OPSBENCH_NAME ($1)."
+    note "OpsBench opens at the name $OPSBENCH_NAME ($1)."
 }
 
-# Section 15 A of the design: offer the hosts-file name; any "no" falls back to opsbench.localhost.
+# Section 15 A of the design: the hosts-file name is the normal path, not a choice. Nothing is asked
+# unless the system needs it: when the file can be written (root, a packaged installer) or sudo
+# already has a valid ticket, the line is added at once; otherwise sudo asks for the computer
+# password, in one line (sudo allows three tries). When it cannot be done (the password not accepted,
+# no rights, no terminal, an unattended run, DEVOPS_LABS_FRIENDLY_NAME=skip) the install goes on with
+# opsbench.localhost and the reason is in the log. The screen shows one plain line, and only when
+# the learner was asked for the password; the closing summary names the address either way.
 setup_friendly_name() {
-    say "Choosing the address OpsBench opens at"
-    local current os why="" need_sudo=0 nonint=0
+    note "Choosing the address OpsBench opens at"
+    local current os why="" need_sudo=0 refused=0 rc
     os=$(detect_os)
     current=$(env_get DEVOPS_LABS_PUBLIC_HOST)
-    # A name the learner set up themselves wins; OpsBench does not offer its own on top of it.
+    # A name the learner set up themselves wins; OpsBench does not add its own on top of it.
     if [ -n "$current" ] && [ "$current" != "$OPSBENCH_NAME" ] && [ "$current" != "$DEFAULT_PUBLIC_HOST" ] \
         && [ "$current" != "$(state_get PUBLIC_HOST)" ]; then
         NAME_REASON="you set the name $current in .env"
-        ok "Keeping your own name $current from .env."
+        note "Keeping your own name $current from .env."
         return 0
     fi
     if hosts_has_line && name_resolves; then
         use_friendly_name "the name $OPSBENCH_NAME is already set up on this computer"
         return 0
     fi
-    if [ "$os" != macos ] && [ "$os" != linux ]; then
-        why="this installer cannot add names on this system (on Windows, install.ps1 can)"
-    elif [ "${DEVOPS_LABS_FRIENDLY_NAME:-}" = skip ]; then
+    if [ "${DEVOPS_LABS_FRIENDLY_NAME:-}" = skip ]; then
         why="DEVOPS_LABS_FRIENDLY_NAME=skip was set"
+    elif [ "$os" != macos ] && [ "$os" != linux ]; then
+        why="this installer cannot add names on this system (on Windows, install.ps1 can)"
     elif [ ! -f "$HOSTS_FILE" ]; then
         why="there is no hosts file at $HOSTS_FILE"
     elif [ -w "$HOSTS_FILE" ]; then
@@ -1663,32 +1880,49 @@ setup_friendly_name() {
         why="this computer has no sudo to make the change"
     fi
     if [ -z "$why" ]; then
-        if [ "${DEVOPS_LABS_AUTO_INSTALL:-0}" = "1" ]; then
-            # Unattended: no question, and sudo only if it would not ask for a password.
-            nonint=1
+        rc=0
+        if [ "$need_sudo" = 0 ]; then
+            hosts_edit_with_rights add 2>> "${INSTALL_LOG:-/dev/null}" || rc=$?
+        elif sudo -n true </dev/null 2>/dev/null; then
+            # sudo has a valid ticket (or needs no password here): nothing to ask.
+            hosts_edit add 1 1 2>> "${INSTALL_LOG:-/dev/null}" || rc=$?
+        elif [ "${DEVOPS_LABS_AUTO_INSTALL:-0}" = "1" ]; then
+            why="an unattended install cannot ask for the computer password"
         elif ! can_prompt; then
-            why="there was no terminal to ask you (run the installer again in a terminal to add it)"
-        elif ! ask_enter_or_skip "OpsBench would like to add the name $OPSBENCH_NAME to this computer so it opens at a friendly address. This needs your password once. Press Enter to continue or S to skip."; then
-            why="you chose to skip it"
+            why="there was no terminal to ask for the computer password (run the installer again in a terminal to add it)"
+        else
+            # sudo shows the one line and reads the answer on the terminal. What it says besides
+            # (a refusal, "not in the sudoers file", the count of wrong tries) goes to the log.
+            echo
+            hosts_edit add 1 0 "$SUDO_ASK_INSTALL" 2>> "${INSTALL_LOG:-/dev/null}" || rc=$?
+            if [ "$rc" = 0 ]; then
+                ok "Done"
+            else
+                refused=1
+            fi
+        fi
+        if [ -z "$why" ] && [ "$rc" != 0 ]; then
+            why="the change was not allowed (no administrator rights, or the password was not accepted; sudo ended with code $rc)"
         fi
     fi
     if [ -z "$why" ]; then
-        if hosts_edit add "$need_sudo" "$nonint"; then
-            state_add HOSTS_LINE 1
-            if hosts_has_line && name_resolves; then
-                use_friendly_name "the name $OPSBENCH_NAME was added to this computer"
-                return 0
-            fi
-            why="it was added, but this computer does not find it yet"
-        else
-            why="the change was not allowed (no administrator rights, or no password given)"
+        state_add HOSTS_LINE 1
+        if hosts_has_line && name_resolves; then
+            use_friendly_name "the name $OPSBENCH_NAME was added to this computer"
+            return 0
         fi
+        why="it was added, but this computer does not find it yet"
     fi
     if [ "$current" = "$OPSBENCH_NAME" ]; then
         env_unset DEVOPS_LABS_PUBLIC_HOST
     fi
     NAME_REASON="the name $OPSBENCH_NAME was not added: $why"
-    ok "Not adding $OPSBENCH_NAME ($why). OpsBench opens at $DEFAULT_PUBLIC_HOST instead; that is fine."
+    note "Not adding $OPSBENCH_NAME ($why). OpsBench opens at $DEFAULT_PUBLIC_HOST instead; that is fine."
+    # No address here: the port is not final yet (port 80 is tried when the app starts), and the
+    # closing summary shows the address that was really used.
+    if [ "$refused" = 1 ]; then
+        show_line "    Carrying on without the password. OpsBench works the same."
+    fi
 }
 
 # ---- start ------------------------------------------------------------------------------------
@@ -1698,7 +1932,7 @@ setup_friendly_name() {
 # (rootless engines and some VMs refuse ports below 1024 even when nothing else uses them).
 start_api_and_wait() {
     local port="$1" budget="$2" start inside_ok=0
-    (cd "$INSTALL_DIR" && docker compose up -d --force-recreate api) || return 1
+    (cd "$INSTALL_DIR" && to_log docker compose up -d --force-recreate api) || return 1
     start=$SECONDS
     while [ $((SECONDS - start)) -lt "$budget" ]; do
         if curl -fsS --max-time 2 "http://127.0.0.1:$port/healthz" 2>/dev/null | grep -q '"ok"'; then
@@ -1714,6 +1948,80 @@ start_api_and_wait() {
     return 1
 }
 
+# An upgrade: the lab images already on this computer are brought up to the new version too, before
+# the new app starts. The app and its lab images are released together and nothing checks one against
+# the other, so a new app would otherwise run its lessons in old lab images until its own update
+# check has fetched them (a minute after it starts, when "Prepare labs in the background" is on; never
+# when it is off or paused). Only images that are here already, with the tag the new app uses, are
+# fetched: a new install has none, so it fetches nothing here. A failure is not fatal (the app's
+# update check tries again); the engine's output goes to the log.
+refresh_present_labs() {
+    local refs ref app="" tag list repo itag id n=0 failed=0
+    refs=$(cd "$INSTALL_DIR" && docker_quiet 60 compose --profile images config --images)
+    for ref in $refs; do
+        case "$ref" in
+            "${IMAGE_PREFIX}api:"*) app="$ref" ;;
+        esac
+    done
+    if [ -z "$app" ]; then
+        note "Could not tell which version the new app is, so no lab image was refreshed (the app's update check does it)."
+        return 0
+    fi
+    tag="${app##*:}"
+    list=$(opsbench_images)
+    while IFS='|' read -r repo itag id; do
+        [ -n "$id" ] || continue
+        [ "$itag" = "$tag" ] || continue
+        [ "$repo:$itag" = "$app" ] && continue
+        n=$((n + 1))
+        # stdin from /dev/null: the loop reads its list on stdin, and the engine must not take it.
+        to_log docker pull "$repo:$itag" </dev/null || failed=$((failed + 1))
+    done <<EOF
+$list
+EOF
+    if [ "$n" -gt 0 ]; then
+        note "Refreshed the $n lab image(s) already on this computer ($failed could not be fetched; the app's update check tries those again)."
+    fi
+    return 0
+}
+
+# Can the app fetch lab images by itself? Since issue #92 it signs in with the access code from .env,
+# which compose.yaml passes to it (GHCR_TOKEN): then it can, whatever the engine keeps its own sign-in
+# in. Without the code in .env (or with a compose.yaml that does not pass it on) the app falls back to
+# the engine's saved sign-in, which it can only read from ~/.docker/config.json (compose.yaml mounts
+# that one file), and only when the engine keeps it there. Docker Desktop and Rancher Desktop usually
+# keep it in the system's keychain instead ("credsStore" in that file), which the app cannot reach:
+# its downloads would then never start, and a new install would have no lab at all. So in that case,
+# unless the file holds a sign-in for ghcr.io and names no credential store, the installer fetches
+# every lab image itself, as it always did. Only the shape of the file is looked at; nothing of it is
+# kept.
+compose_passes_code() {
+    grep -Eq '^[[:space:]]*-[[:space:]]*GHCR_TOKEN=[$][{]GHCR_TOKEN' "$INSTALL_DIR/compose.yaml" 2>/dev/null
+}
+
+# An install pinned to one app version (DEVOPS_LABS_VERSION in .env, anything but the moving "0" or
+# "latest") may run an app from before issue #92, which ignores the code it is handed: it is not
+# counted on, and the answer comes from the shape of config.json as before.
+app_version_pinned() {
+    case "$(env_get DEVOPS_LABS_VERSION)" in
+        ''|0|latest) return 1 ;;
+    esac
+    return 0
+}
+
+app_can_fetch_labs() {
+    if [ -n "$(env_get GHCR_TOKEN)" ] && compose_passes_code && ! app_version_pinned; then return 0; fi
+    local file="$HOME/.docker/config.json" flat
+    [ -f "$file" ] && [ -r "$file" ] || return 1
+    flat=$(tr -d ' \t\r\n' < "$file" 2>/dev/null) || return 1
+    case "$flat" in
+        *'"credsStore":""'*) ;;
+        *'"credsStore":'*) return 1 ;;
+    esac
+    if printf '%s' "$flat" | grep -Eq '"credHelpers":\{[^{}]*ghcr\.io'; then return 1; fi
+    printf '%s' "$flat" | grep -Eq '"[^"]*ghcr\.io[^"]*":\{[^{}]*"auth":"[^"]+"'
+}
+
 start_stack() {
     # Lab containers this install's app started are removed BEFORE the pull+recreate, so no running
     # lesson keeps a stale image alive (a learner upgrading would otherwise see the new API talking
@@ -1721,42 +2029,62 @@ start_stack() {
     # this install's id (label devops-labs.install) are touched: the labs of another OpsBench on
     # the same computer stay. When the id cannot be told (the old app is not running), nothing is
     # removed here; the app removes its own left-over labs and their networks when it starts.
-    say "Stopping any running lab containers (so the upgrade actually takes effect)"
+    note "Stopping any running lab containers (so the upgrade actually takes effect)"
     [ -n "$OLD_INSTALL_ID" ] || find_old_install_id
     remove_own_labs
 
-    # Pull BOTH the api image AND the lab images. Without `--profile images`,
-    # `docker compose pull` only pulls the api; the per-lesson images stay on
-    # whatever the user had cached from last time, which is exactly the "stuck
-    # on stale containers" bug this installer is trying to avoid. One pull up
-    # front is slower, but the next lab start is instant and uses the fix.
-    say "Pulling images (first time: about two minutes; upgrades: seconds)"
-    (cd "$INSTALL_DIR" && docker compose --profile images pull) \
-        || fail "Pull failed. Usually a token problem; re-run the installer to re-login."
+    # Only the app's image by default: since v0.13.0 the app prepares the lab images itself, in the
+    # background (api/devops_labs/downloads.py), the lab the learner opens first, signing in with the
+    # access code from .env. Lab images that are already here (an upgrade) are refreshed too, see
+    # refresh_present_labs. When the app cannot sign in for them (app_can_fetch_labs: no code in .env
+    # and no sign-in it can read), or with DEVOPS_LABS_PRELOAD_LABS=1, every lab image is pulled
+    # here, as before. The engine's raw output (image names, megabytes) goes to the log; the screen
+    # shows one line.
+    local pull_what="api" pull_rc=0 preload=0
+    if [ "${DEVOPS_LABS_PRELOAD_LABS:-0}" = 1 ]; then
+        preload=1
+    elif ! app_can_fetch_labs; then
+        preload=1
+        note "The app cannot be counted on to sign in with the access code (none in .env, compose.yaml does not pass it on, or .env pins an app version), and the engine keeps its ghcr.io sign-in where the app cannot read it (a credential store, or no entry in ~/.docker/config.json), so the installer fetches every lab image itself."
+    fi
+    if [ "$preload" = 1 ]; then
+        busy_start "Getting OpsBench and all its labs ready (this can take a while)..."
+        (cd "$INSTALL_DIR" && to_log docker compose --profile images pull) || pull_rc=$?
+        pull_what="every image"
+    else
+        busy_start "Getting OpsBench ready..."
+        (cd "$INSTALL_DIR" && to_log docker compose pull api) || pull_rc=$?
+    fi
+    if [ "$pull_rc" != 0 ]; then
+        note "docker compose pull ($pull_what) failed with exit code $pull_rc"
+        fail "OpsBench could not be fetched. Check the internet connection and run the installer again (what was already fetched is kept). If it says the access code was refused, paste the newest one from your email. The install log has the details."
+    fi
+    [ "$preload" = 1 ] || refresh_present_labs
 
-    say "Starting the stack"
     # --force-recreate: if a previous install left an api container around with
     # a stale port mapping OR an older image id, docker compose up alone would
     # just start it again with the old binding. Force-recreate ensures the
     # current .env + freshly-pulled image win.
+    note "Starting the stack"
     if [ "$PORT_PLAN" = try80 ]; then
         if start_api_and_wait 80 90; then
             PORT_REASON="port 80 was free, so the address needs no port number"
-            ok "OpsBench answers on port 80."
+            note "OpsBench answers on port 80."
         else
             local fallback
-            warn "Port 80 cannot be used on this computer (another program has it, or the container runtime does not allow it). Nothing else was changed."
-            (cd "$INSTALL_DIR" && docker compose down) >/dev/null 2>&1 || true
+            note "Port 80 cannot be used on this computer (another program has it, or the container runtime does not allow it). Nothing else was changed."
+            (cd "$INSTALL_DIR" && to_log docker compose down) || true
             fallback=$(next_free_port "$FALLBACK_PORT") \
-                || fail "No free port from $FALLBACK_PORT on. Set DEVOPS_LABS_PORT=<free port> in $INSTALL_DIR/.env and re-run."
+                || fail "OpsBench found no free port on this computer (tried $FALLBACK_PORT and the 200 after it). Set DEVOPS_LABS_PORT=<free port> in $INSTALL_DIR/.env and run the installer again."
             env_set DEVOPS_LABS_PORT "$fallback"
             PORT_REASON="port 80 could not be used on this computer, so OpsBench uses port $fallback"
-            ok "Using port $fallback instead."
-            (cd "$INSTALL_DIR" && docker compose up -d --force-recreate api) \
-                || fail "OpsBench's container did not start on port $fallback. Email $SUPPORT with the output above."
+            note "Using port $fallback instead."
+            (cd "$INSTALL_DIR" && to_log docker compose up -d --force-recreate api) \
+                || fail "OpsBench did not start. Run the installer again; if it happens again, email $SUPPORT and attach the install log."
         fi
     else
-        (cd "$INSTALL_DIR" && docker compose up -d --force-recreate api)
+        (cd "$INSTALL_DIR" && to_log docker compose up -d --force-recreate api) \
+            || fail "OpsBench did not start. Run the installer again; if it happens again, email $SUPPORT and attach the install log."
     fi
 
     # Reclaim disk from the previous version's now-untagged image layers. `docker
@@ -1771,9 +2099,9 @@ start_stack() {
     local reclaimed
     reclaimed=$(docker image prune -f 2>&1 | sed -n 's/.*Total reclaimed space: \(.*\)/\1/p')
     if [ -n "$reclaimed" ] && [ "$reclaimed" != "0B" ]; then
-        ok "Reclaimed $reclaimed of disk from old image layers."
+        note "Reclaimed $reclaimed of disk from old image layers."
     fi
-    say "Confirming the license took effect"
+    note "Confirming the license took effect"
     local port
     # env_get strips CR, whitespace and quotes. Without this, a Windows-style line
     # ending in .env would leave an invisible \r in $port and every curl below
@@ -1782,10 +2110,10 @@ start_stack() {
     # Belt-and-suspenders: port must be a reasonable positive integer.
     case "$port" in
         ''|*[!0-9]*)
-            fail "DEVOPS_LABS_PORT in $INSTALL_DIR/.env is not a valid number (got '$port'). Fix it and re-run."
+            fail "The port in OpsBench's settings is not a number (DEVOPS_LABS_PORT='$port' in $INSTALL_DIR/.env). Fix it and run the installer again."
             ;;
     esac
-    echo "    (polling http://localhost:$port/api/license)"
+    note "(polling http://localhost:$port/api/license)"
     # Poll /api/license for up to 60s. Each attempt caps at 2s so a slow or
     # hung API doesn't blow the whole budget on one call. First-start boots
     # can take a while after a cold image pull.
@@ -1801,18 +2129,19 @@ start_stack() {
     # Teardown helper: a bad license state should leave nothing half-running.
     # Dumps the last 40 lines of the api log first so the user sees what
     # actually went wrong (an expired key, a crash, a port conflict etc.).
+    # The diagnosis (port mapping, the app's last 40 log lines) goes to the install log.
     stop_and_fail() {
-        warn "Container port mapping (so you can see where traffic should land):"
-        (docker port devops-labs-api-1 2>&1) | sed 's/^/        /' >&2 || true
-        warn "Last 40 lines of the api container log (for diagnosis):"
-        (cd "$INSTALL_DIR" && docker compose logs api --tail 40 2>&1) | sed 's/^/        /' >&2 || true
-        warn "Tearing down the half-started stack so it doesn't sit in a broken state..."
-        (cd "$INSTALL_DIR" && docker compose down) >/dev/null 2>&1 || true
+        note "Container port mapping:"
+        to_log docker port devops-labs-api-1 || true
+        note "Last 40 lines of the api container log:"
+        (cd "$INSTALL_DIR" && to_log docker compose logs api --tail 40) || true
+        note "Tearing down the half-started stack so it doesn't sit in a broken state."
+        (cd "$INSTALL_DIR" && to_log docker compose down) || true
         fail "$1"
     }
     case "$kind" in
         licensed)
-            ok "License is active."
+            note "License is active."
             ;;
         no-key|refused)
             # The app has its own enter-a-key screen (design section 14), so it keeps running: this
@@ -1822,22 +2151,25 @@ start_stack() {
             else
                 LICENSE_NOTE="Your licence key was not accepted (keys from before this version no longer work). OpsBench asks for a key when it opens: paste the new key you were emailed and press Activate. No new key yet? Email $SUPPORT."
             fi
-            warn "$LICENSE_NOTE"
+            note "$LICENSE_NOTE"
             ;;
         expired-grace)
-            warn "License is in the 3-day grace period. The app works, but please renew soon."
+            warn "Your licence has expired. OpsBench keeps working for 3 more days; email $SUPPORT to renew."
             ;;
         expired-blocked)
-            stop_and_fail "License is expired past its 3-day grace period. The API will return 503 on every request. Email $SUPPORT for a renewal, then update $INSTALL_DIR/.env with the new key and re-run."
+            stop_and_fail "Your licence has expired. Email $SUPPORT to renew it, then paste the new key into OpsBench (or put it in $INSTALL_DIR/.env) and run the installer again."
             ;;
         "")
-            stop_and_fail "The API never responded on http://localhost:$port/api/license after 60s. Likely a boot issue; check 'docker compose -p devops-labs logs api' for the real error."
+            note "The API never responded on http://localhost:$port/api/license after 60s."
+            stop_and_fail "OpsBench started but did not answer within a minute. Run the installer again; if it happens again, email $SUPPORT and attach the install log."
             ;;
         *)
-            stop_and_fail "Unexpected license state '$kind'. Run 'curl -s http://localhost:$port/api/license' for the full response."
+            note "Unexpected license state '$kind' from http://localhost:$port/api/license"
+            stop_and_fail "OpsBench answered in a way this installer does not know. Email $SUPPORT and attach the install log."
             ;;
     esac
     compute_final_url "$port"
+    busy_end "✓"
 }
 
 # The address to print and open: the name in .env (the friendly name when it was set up), else
@@ -1848,18 +2180,23 @@ compute_final_url() {
     case "$host" in
         ''|*[!A-Za-z0-9.-]*) host="$DEFAULT_PUBLIC_HOST" ;;
     esac
-    FINAL_URL=$(public_url "$host" "$port")
-    # Safari does not resolve *.localhost names (Apple's networking refuses them), and neither do the
-    # other browsers built on Apple's WebKit (DuckDuckGo, Orion). A Mac whose default browser is one of
-    # them opens the plain localhost address instead.
+    FINAL_URL=$(browser_url "$host" "$port")
+    if [ "$FINAL_URL" != "$(public_url "$host" "$port")" ]; then
+        NAME_REASON="$NAME_REASON; your default browser (Safari or another WebKit browser) does not open .localhost names, so the plain localhost address is used"
+    fi
+}
+
+# The address for host $1 and port $2. Safari does not resolve *.localhost names (Apple's networking
+# refuses them), and neither do the other browsers built on Apple's WebKit (DuckDuckGo, Orion). A Mac
+# whose default browser is one of them opens the plain localhost address instead.
+browser_url() {
+    local host="$1" port="$2"
     if [ "$(detect_os)" = "macos" ] && [ "$host" != "${host%.localhost}" ]; then
         case "$(mac_default_browser)" in
-            ''|com.apple.safari*|com.duckduckgo.*|com.kagi.*)
-                FINAL_URL=$(public_url localhost "$port")
-                NAME_REASON="$NAME_REASON; your default browser (Safari or another WebKit browser) does not open .localhost names, so the plain localhost address is used"
-                ;;
+            ''|com.apple.safari*|com.duckduckgo.*|com.kagi.*) host=localhost ;;
         esac
     fi
+    public_url "$host" "$port"
 }
 
 mac_default_browser() {
@@ -1929,7 +2266,8 @@ POLL="${DEVOPS_LABS_POLL:-2}"
 PATH="$PATH:$OPSBENCH_DOCKER_DIR:$HOME/.rd/bin:/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin"
 export PATH
 # docker compose reads the environment before .env; .env must be the only source.
-unset DEVOPS_LABS_LICENSE_KEY DEVOPS_LABS_PORT DEVOPS_LABS_PUBLIC_HOST DEVOPS_LABS_ALLOWED_HOSTS DEVOPS_LABS_VERSION
+unset DEVOPS_LABS_LICENSE_KEY DEVOPS_LABS_PORT DEVOPS_LABS_PUBLIC_HOST DEVOPS_LABS_ALLOWED_HOSTS DEVOPS_LABS_VERSION \
+    GHCR_TOKEN GHCR_USER
 
 if [ -d "$OPSBENCH_HOME" ]; then
     LOG="$OPSBENCH_HOME/launcher.log"
@@ -2277,7 +2615,7 @@ EOF
     mv "$tmpdir/$name.app" "$app"
     rm -rf "$tmpdir"
     touch "$app"
-    ok "$app"
+    note "Launcher: $app"
 }
 
 # A .desktop entry in the applications menu. $1 = file name, $2 = shown name, $3 = action, $4 = comment.
@@ -2302,20 +2640,20 @@ write_desktop_entry() {
         echo 'X-OpsBench=true'
     } > "$dir/$file"
     chmod 755 "$dir/$file"
-    ok "$dir/$file"
+    note "Launcher: $dir/$file"
 }
 
 install_launcher() {
     local os
     os=$(detect_os)
-    say "Installing the OpsBench launcher"
+    note "Installing the OpsBench launcher"
     case "$os" in
         macos)
             curl -fsSL "$RAW/OpsBench.icns" -o "$INSTALL_DIR/OpsBench.icns" 2>/dev/null || rm -f "$INSTALL_DIR/OpsBench.icns"
             write_launcher_script
             write_mac_app "OpsBench" start fun.opsbench.launcher || true
             write_mac_app "Stop OpsBench" stop fun.opsbench.stop || true
-            LAUNCHER_HOW="open OpsBench from Launchpad, Spotlight or your Applications folder"
+            LAUNCHER_HOW="Open it from Launchpad"
             ;;
         linux)
             curl -fsSL "$RAW/opsbench.png" -o "$INSTALL_DIR/opsbench.png" 2>/dev/null || rm -f "$INSTALL_DIR/opsbench.png"
@@ -2325,11 +2663,11 @@ install_launcher() {
             if command -v update-desktop-database >/dev/null 2>&1; then
                 update-desktop-database "$(apps_dir)" >/dev/null 2>&1 || true
             fi
-            LAUNCHER_HOW="open OpsBench from your applications menu"
+            LAUNCHER_HOW="Open it from your applications menu"
             ;;
         *)
-            LAUNCHER_HOW="on Windows, run install.ps1 in PowerShell to get the Start menu and Desktop shortcuts"
-            warn "No launcher here: $LAUNCHER_HOW."
+            LAUNCHER_HOW=""
+            note "No launcher here: on Windows, run install.ps1 in PowerShell to get the Start menu and Desktop shortcuts."
             ;;
     esac
 }
@@ -2454,40 +2792,49 @@ docker_start_at_login_linux() {
 }
 
 enable_start_at_login() {
-    say "Making OpsBench come back after a restart"
+    note "Making OpsBench come back after a restart"
     case "$(detect_os)/${RUNTIME_KIND:-docker}" in
         macos/rancher|linux/rancher) rancher_start_at_login ;;
         macos/docker) docker_desktop_start_at_login_mac ;;
         linux/docker) docker_start_at_login_linux ;;
         *) LOGIN_REPORT="Not changed on this system. Open OpsBench after a restart." ;;
     esac
-    ok "$LOGIN_REPORT"
+    note "After a restart: $LOGIN_REPORT"
 }
 
+# The closing summary: at most four short lines. Everything else (why this address, the login item,
+# the folder, the copy of the progress, how to uninstall) goes to the install log.
 finish() {
-    echo
-    say "Done. OpsBench is running at $FINAL_URL"
-    echo "    Address chosen: $FINAL_URL ($NAME_REASON; $PORT_REASON)."
+    note "Address chosen: $FINAL_URL ($NAME_REASON; $PORT_REASON)."
     case "$FINAL_URL" in
-        *opsbench.localhost*) echo "    (http://localhost${FINAL_URL##*.localhost} works too.)" ;;
+        *opsbench.localhost*) note "(http://localhost${FINAL_URL##*.localhost} works too.)" ;;
     esac
-    echo "    From now on: ${LAUNCHER_HOW:-open OpsBench from your applications}. It starts everything"
-    echo "    and opens your browser. 'Stop OpsBench' stops it; your progress is kept."
-    echo "    After a restart: $LOGIN_REPORT"
-    echo "    OpsBench's folder: $INSTALL_DIR"
-    if [ -n "$BACKUP_FILE" ]; then
-        echo "    A copy of your progress from before the clean-up: $BACKUP_FILE"
+    note "From now on: open OpsBench from the launcher. It starts everything and opens your browser. 'Stop OpsBench' stops it; your progress is kept."
+    note "After a restart: $LOGIN_REPORT"
+    note "OpsBench's folder: $INSTALL_DIR"
+    [ -n "$BACKUP_FILE" ] && note "A copy of your progress from before the clean-up: $BACKUP_FILE"
+    [ -n "$LICENSE_NOTE" ] && note "Licence: $LICENSE_NOTE"
+    if [ "$INSTALL_DIR" = "$NEW_DEFAULT_DIR" ] || [ "$INSTALL_DIR" = "$LEGACY_DIR" ]; then
+        note "To remove OpsBench later: curl -fsSL $RAW/install.sh | bash -s -- --uninstall"
+    else
+        note "To remove OpsBench later: curl -fsSL $RAW/install.sh | DEVOPS_LABS_HOME=$(printf '%q' "$INSTALL_DIR") bash -s -- --uninstall"
+    fi
+    echo
+    say "OpsBench is ready."
+    if [ -n "$LAUNCHER_HOW" ]; then
+        show_line "    $LAUNCHER_HOW, or go to $FINAL_URL"
+    else
+        show_line "    Open $FINAL_URL in your browser."
     fi
     if [ -n "$LICENSE_NOTE" ]; then
-        echo "    Licence: $LICENSE_NOTE"
+        show_line "    OpsBench will ask for your licence key when it opens."
     fi
-    if [ "$INSTALL_DIR" = "$NEW_DEFAULT_DIR" ] || [ "$INSTALL_DIR" = "$LEGACY_DIR" ]; then
-        echo "    To remove OpsBench later: curl -fsSL $RAW/install.sh | bash -s -- --uninstall"
-    else
-        echo "    To remove OpsBench later: curl -fsSL $RAW/install.sh | DEVOPS_LABS_HOME=$(printf '%q' "$INSTALL_DIR") bash -s -- --uninstall"
-    fi
+    show_line "    Install log: ${INSTALL_LOG:-(none could be written)}"
     open_browser "$FINAL_URL"
 }
+
+# A plain line on screen, kept in the log too.
+show_line() { log_line "$*"; printf '%s\n' "$*"; }
 
 # ---- uninstall ---------------------------------------------------------------------------------
 
@@ -2577,11 +2924,12 @@ uninstall_main() {
             ok "Stopped OpsBench and deleted its data."
         else
             (cd "$INSTALL_DIR" && docker compose down) >/dev/null 2>&1 || true
-            ok "Stopped OpsBench (your progress is kept in Docker's volume devops-labs_data)."
+            note "The progress stays in the volume $DATA_VOLUME."
+            ok "Stopped OpsBench. Your progress is kept."
         fi
     elif [ -f "$INSTALL_DIR/compose.yaml" ]; then
         # With the runtime down nothing can be stopped, and the container would come back with it.
-        warn "Your container runtime (Docker Desktop or Rancher Desktop) is not running, so OpsBench's container could not be stopped and removed. Start the runtime and run this uninstall again to finish; nothing of your progress was deleted."
+        warn "Docker Desktop or Rancher Desktop, which OpsBench runs on, is not running, so OpsBench itself could not be stopped and removed. Start it and run this uninstall again to finish; nothing of your progress was deleted."
     fi
     remove_launcher
     remove_hosts_line
@@ -2604,7 +2952,7 @@ uninstall_main() {
     elif [ -d "$INSTALL_DIR" ]; then
         ok "Kept $INSTALL_DIR (your licence key and settings), so installing again picks up where you left off."
     fi
-    say "OpsBench is removed. Your container runtime (Docker Desktop or Rancher Desktop) was left installed."
+    say "OpsBench is removed. Docker Desktop or Rancher Desktop, which it ran on, was left installed."
 }
 
 main() {

@@ -32,23 +32,30 @@ as one line. The first part only switches on the secure connection GitHub needs.
 
 The installer will:
 
-1. Check your computer (Docker, disk, memory) and start Docker Desktop or Rancher Desktop if needed.
-2. Ask you for your **pull token** (`github_pat_...`). Hidden as you type.
-3. Ask you for your **license key** (`eyJ...`). Visible so you can confirm the paste.
-4. Offer to add a **friendly name** for OpsBench to this computer, so it opens at the same short
-   address in every browser. This needs your password once (on Windows, one "allow changes" prompt).
-   Press **Enter** to say yes or **S** to skip; skipping is fine, OpsBench then opens at
-   `http://opsbench.localhost`.
-5. Pick the port for you (it tries the one that needs no number in the address first).
-6. Download OpsBench, start it, and open it in your browser.
-7. Put **OpsBench** and **Stop OpsBench** in your applications, and make your container runtime start
-   when you log in. It tells you at the end exactly what it turned on, and the address it chose.
+1. Check your computer and start Docker Desktop or Rancher Desktop if needed.
+2. Ask you for your **access code** (`github_pat_...` in your email). Hidden as you type.
+3. Ask you for your **licence key** (`eyJ...`). Visible so you can confirm the paste.
+4. Finish setting up the short address `http://opsbench.teach`. On a Mac or Linux you are asked for
+   your computer password once ("Enter your computer password to finish setting up OpsBench"; your
+   computer checks it, the installer never sees it); on Windows one "allow changes" prompt appears.
+   If that cannot be done, the installer carries on and OpsBench opens at `http://opsbench.localhost`
+   instead.
+5. Get OpsBench ready, start it and open it in your browser. Your labs are then prepared in the
+   background while you learn (the lab you open first is prepared first). On some computers the
+   installer prepares all your labs itself before it opens OpsBench; that takes longer, and the line
+   on screen then reads "Getting OpsBench and all its labs ready (this can take a while)...".
+6. Put **OpsBench** and **Stop OpsBench** in your applications, and make OpsBench come back after a
+   restart where that can be done safely.
 
-> **Where do the two values come from?** Both are in the welcome email you received. The first (`eyJ...`) is your license key. The second (`github_pat_...`) is your pull token for the Docker images.
+At the end it shows four lines at most: that OpsBench is ready, how to open it, (only when needed)
+that OpsBench will ask for your licence key when it opens, and where the install log is. Everything
+else it did (the address and why, what it turned on, the folder, how to uninstall) is in that log.
+
+> **Where do the two values come from?** Both are in the welcome email you received. The first (`eyJ...`) is your licence key. The second (`github_pat_...`) is your access code.
 
 If the installer stops, it says why, and names a log file: `install.log` in your OpsBench folder, or
 `opsbench-install-<date>.log` in your temporary folder when it stopped early. The window stays open.
-Email that file to support@opsbench.fun; it never holds your licence key or pull token.
+Email that file to support@opsbench.fun; it never holds your licence key or access code.
 
 ## 3. Open OpsBench
 

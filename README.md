@@ -20,18 +20,18 @@ curl -fsSL https://raw.githubusercontent.com/limanalhassan/devops-labs-config/ma
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; irm https://raw.githubusercontent.com/limanalhassan/devops-labs-config/main/install.ps1 | iex
 ```
 
-Both installers prompt you for your pull token (hidden input) and your license key as they go. No file to create first. If you'd rather supply the values non-interactively, see [INSTALL.md](INSTALL.md) for the `.env` approach.
+Both installers prompt you for your access code (the pull token, hidden input) and your license key as they go. No file to create first. If you'd rather supply the values non-interactively, see [INSTALL.md](INSTALL.md) for the `.env` approach.
 
 Both scripts do the same thing:
 1. Check prerequisites (Docker running, Compose v2, free disk, free RAM).
-2. Ask for the pull token (one long string from your welcome email) and log in to ghcr.io.
+2. Ask for the access code (the pull token, one long string from your welcome email) and log in to ghcr.io.
 3. Download `compose.yaml` and `.env.example` into `~/opsbench/` (`%USERPROFILE%\opsbench\` on Windows). An older install in `~/devops-labs` stays where it is when you upgrade it.
 4. Ask for your license key, write `.env`, and pick the port (one that needs no number in the address when it can).
-5. Offer to add a friendly name for OpsBench to this computer (optional; needs your password once).
-6. Pull the Docker images, start OpsBench, and confirm `/api/license` reads `licensed`.
-7. Add **OpsBench** and **Stop OpsBench** to your applications (Mac: `~/Applications`; Windows: Start menu and Desktop; Linux: applications menu) and make your container runtime start when you log in, where that can be done safely. It tells you what it turned on and which address it chose.
+5. Add the friendly name `opsbench.teach` to this computer (`sudo` asks for the computer password once, or one Windows "allow changes" prompt; when that cannot be done it carries on with `opsbench.localhost`).
+6. Pull the app's image (an upgrade also refreshes the lab images already on the computer), start OpsBench, and confirm `/api/license` reads `licensed`. The app then prepares the remaining lab images in the background. When Docker keeps its sign-in in a credential store (the default of Docker Desktop), where the app cannot read it, the installer pulls every lab image itself instead.
+7. Add **OpsBench** and **Stop OpsBench** to your applications (Mac: `~/Applications`; Windows: Start menu and Desktop; Linux: applications menu) and make your container runtime start when you log in, where that can be done safely. The closing lines give the address; what it turned on and why it chose that address are in the install log.
 
-Total time: about 2 minutes, mostly waiting for the image pull.
+Total time: about a minute to the first screen when the app prepares the labs in the background; longer when the installer fetches every lab itself (see step 6).
 
 ## Using OpsBench every day
 

@@ -22,6 +22,13 @@ services:
       # 127.0.0.1, plus any comma-separated names in DEVOPS_LABS_ALLOWED_HOSTS.
       - DEVOPS_LABS_PUBLIC_HOST=${DEVOPS_LABS_PUBLIC_HOST:-opsbench.localhost}
       - DEVOPS_LABS_ALLOWED_HOSTS=${DEVOPS_LABS_ALLOWED_HOSTS:-}
+      # The access code from .env (a read-only pull token), so the app signs in to fetch lab images
+      # itself, whatever the engine keeps its own sign-in in (a credential store such as Docker
+      # Desktop's cannot be read from inside this container). The app never logs it, never shows it
+      # and never hands it to a lab. It can be read by anyone who can run `docker inspect` on this
+      # computer, like the licence key above. Empty: the app uses the sign-in in config.json below.
+      - GHCR_TOKEN=${GHCR_TOKEN:-}
+      - GHCR_USER=${GHCR_USER:-limanalhassan}
     volumes:
       # The API creates and removes lab containers through your Docker engine.
       - /var/run/docker.sock:/var/run/docker.sock

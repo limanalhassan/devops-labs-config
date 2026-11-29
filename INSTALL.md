@@ -37,13 +37,21 @@ you open OpsBench again.
 
 OpsBench is published on this computer only (`127.0.0.1`), never on your network.
 
-- **Name.** The installer offers to add one line to the hosts file (`/etc/hosts`, or
+- **Name.** The installer adds one line to the hosts file (`/etc/hosts`, or
   `C:\Windows\System32\drivers\etc\hosts`), ending in `# OpsBench`, so a short friendly name works in
-  every browser, offline. It needs your password once (Windows: one "allow changes" prompt). Skipped,
-  refused or not possible, OpsBench uses `http://opsbench.localhost` instead (and plain
-  `http://localhost` when your Mac's default browser is Safari or another WebKit browser, which do not
-  open `.localhost` names), with the port after it when the port is not 80. The installer prints which
-  address it chose and why.
+  every browser, offline. This is the normal path, not a question: on a Mac or Linux you are asked for
+  your computer password once, only when the system needs it (nothing is asked when sudo already has
+  your password or you are root). The question comes from the system's own `sudo`, which reads the
+  password itself: the installer never sees it, keeps it or writes it anywhere, and Touch ID works if
+  you have set it up for `sudo`. On Windows one "allow changes" prompt appears unless PowerShell
+  already runs as administrator. When it cannot be done (the password not accepted three times, no
+  administrator rights, the prompt declined, no terminal), the install goes on and OpsBench uses
+  `http://opsbench.localhost` instead (and plain `http://localhost` when your Mac's default browser is
+  Safari or another WebKit browser, which do not open `.localhost` names), with the port after it
+  when the port is not 80. After a password or prompt that did not work the installer says "Carrying
+  on without the password. OpsBench works the same."; the address it really uses is in the closing
+  lines, and the reason is in the install log. `DEVOPS_LABS_FRIENDLY_NAME=skip` leaves the name out
+  without a word (unattended installs and tests).
 - **Port.** A new install tries port 80 first, so the address needs no port number. If something else
   uses port 80, or your container runtime does not allow it, it uses 8224, or the next free port after
   it. It never stops or changes whatever already uses port 80. An existing install keeps the port in its
@@ -94,8 +102,8 @@ uses (only the `ghcr.io/limanalhassan/devops-labs-*` names listed in the new `co
 force, so an image in use stays), the OpsBench apps or shortcuts and login item, and the files an
 OpsBench installer put in the old folder. If the old folder holds anything else, the folder and those
 other files stay. Your other containers, images and volumes are never touched. The old port is kept
-when the old app showed one. If the saved pull token has expired, the installer asks for the newest
-one. The copy of your progress is a `.tgz` file only you can read; the section
+when the old app showed one. If the saved pull token (the "access code") has expired, the installer
+asks for the newest one. The copy of your progress is a `.tgz` file only you can read; the section
 [Putting a saved copy of your progress back](#putting-a-saved-copy-of-your-progress-back-advanced)
 shows how to use it, or email support@opsbench.fun and we will help.
 
@@ -301,9 +309,25 @@ It says why in plain words and names a log file of the run: `install.log` in the
 (`~/opsbench`, `%USERPROFILE%\opsbench` on Windows), or `opsbench-install-<date>.log` in the temporary
 folder (`%TEMP%` on Windows) when it stopped before that folder was made. Email that file to
 support@opsbench.fun; it holds the installer's messages only, never the licence key or the pull token.
-On Windows the window stays open until you press Enter. "Your download token was refused" means the
+On Windows the window stays open until you press Enter. "Your access code was not accepted" means the
 pull token is wrong, cut short or expired (they are replaced every 90 days): paste the newest one
 from your email when the installer asks, or put it in `.env` as `GHCR_TOKEN=`.
+
+### What the installer shows, and what it fetches
+
+The screen shows a few plain lines; every detail (versions, the address and why, ports, the login
+item, the folder, the engine's own output) is in the install log. A new install fetches only the
+OpsBench app; the app then prepares the lab images in the background, the lab you open first. An
+upgrade also brings the lab images that are already on the computer up to the new version before
+the new app starts, so a lab never runs on an old image (the app's own update check, a minute after
+it starts and then daily, catches anything that could not be fetched then).
+
+The app can fetch lab images only when Docker keeps its sign-in in `~/.docker/config.json`, the one
+file the app can read. Docker Desktop and Rancher Desktop usually keep it in the system's keychain
+or credential store instead (`"credsStore"` in that file). The installer looks at the file, and when
+the app could not sign in it fetches every lab image itself during the install, as older versions
+did: the install takes longer ("Getting OpsBench and all its labs ready..."), and every lab is there
+when it ends. `DEVOPS_LABS_PRELOAD_LABS=1` in front of the command asks for the same on any computer.
 
 ### OpsBench says Docker Desktop or Rancher Desktop did not start
 
