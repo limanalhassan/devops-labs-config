@@ -117,9 +117,11 @@ MIN_RAM_GB=8
 FALLBACK_PORT=8224
 # The address OpsBench opens at: http://opsbench.localhost, with :<port> unless the port is 80.
 # Names ending in .localhost reach this computer by themselves (no network, no hosts file) in Chrome,
-# Edge and Firefox. Safari and the other browsers built on Apple's WebKit refuse them, so a Mac whose
-# default browser is one of those opens http://localhost:<port> instead (browser_url below). The
-# installer's own checks always use localhost, never this name.
+# Edge and Firefox. Safari and the other browsers built on Apple's WebKit refuse them, so on a Mac
+# OpsBench always opens in Google Chrome when it is installed, else Microsoft Edge (mac_browser_app
+# below). Only a Mac with neither, whose default browser is a WebKit one, opens
+# http://localhost:<port> instead (browser_url below). The installer's own checks always use
+# localhost, never this name.
 DEFAULT_PUBLIC_HOST=opsbench.localhost
 # The file in the install folder that records what this installer turned on, so the uninstaller
 # undoes exactly that and nothing else.
@@ -2318,21 +2320,35 @@ compute_final_url() {
     esac
     FINAL_URL=$(browser_url "$host" "$port")
     if [ "$FINAL_URL" != "$(public_url "$host" "$port")" ]; then
-        NAME_REASON="$NAME_REASON; your default browser (Safari or another WebKit browser) does not open .localhost names, so the plain localhost address is used"
+        NAME_REASON="$NAME_REASON; Chrome and Edge are not installed and your default browser (Safari or another WebKit browser) does not open .localhost names, so the plain localhost address is used"
     fi
 }
 
 # The address for host $1 and port $2. Safari does not resolve *.localhost names (Apple's networking
 # refuses them), and neither do the other browsers built on Apple's WebKit (DuckDuckGo, Orion). A Mac
-# whose default browser is one of them opens the plain localhost address instead.
+# opens OpsBench in Chrome or Edge when one is installed (open_browser); only a Mac with neither,
+# whose default browser is a WebKit one, opens the plain localhost address instead.
 browser_url() {
     local host="$1" port="$2"
-    if [ "$(detect_os)" = "macos" ] && [ "$host" != "${host%.localhost}" ]; then
+    if [ "$(detect_os)" = "macos" ] && [ "$host" != "${host%.localhost}" ] && [ -z "$(mac_browser_app)" ]; then
         case "$(mac_default_browser)" in
             ''|com.apple.safari*|com.duckduckgo.*|com.kagi.*) host=localhost ;;
         esac
     fi
     public_url "$host" "$port"
+}
+
+# The browser OpsBench opens in on a Mac: Google Chrome when installed, else Microsoft Edge (both open
+# *.localhost names). Prints nothing when neither is installed: the default browser is used.
+mac_browser_app() {
+    local app
+    for app in "Google Chrome" "Microsoft Edge"; do
+        if open -Ra "$app" >/dev/null 2>&1; then
+            printf '%s' "$app"
+            return 0
+        fi
+    done
+    return 0
 }
 
 mac_default_browser() {
@@ -2351,7 +2367,13 @@ open_browser() {
     [ -n "${SSH_CONNECTION:-}${SSH_CLIENT:-}" ] && return 0
     case "$(detect_os)" in
         macos)
-            open "$url" >/dev/null 2>&1 || true
+            local app
+            app=$(mac_browser_app)
+            if [ -n "$app" ]; then
+                open -a "$app" "$url" >/dev/null 2>&1 || open "$url" >/dev/null 2>&1 || true
+            else
+                open "$url" >/dev/null 2>&1 || true
+            fi
             ;;
         linux)
             { command -v xdg-open >/dev/null 2>&1 && xdg-open "$url" >/dev/null 2>&1; } || true
@@ -2557,6 +2579,19 @@ mac_default_browser() {
         | awk '/LSHandlerRoleAll/ {role=$3} /LSHandlerURLScheme = http;/ {gsub(/[";]/, "", role); print role; exit}'
 }
 
+# OpsBench opens in Google Chrome when installed, else Microsoft Edge (both open *.localhost names);
+# nothing printed means neither is installed and the default browser is used.
+mac_browser_app() {
+    local app
+    for app in "Google Chrome" "Microsoft Edge"; do
+        if open -Ra "$app" >/dev/null 2>&1; then
+            printf '%s' "$app"
+            return 0
+        fi
+    done
+    return 0
+}
+
 name_resolves() {
     case "$OS" in
         Darwin) dscacheutil -q host -a name "$1" 2>/dev/null | grep -q '^ip_address: 127\.0\.0\.1$' ;;
@@ -2577,8 +2612,8 @@ address() {
         localhost|*.localhost) ;;
         *) name_resolves "$host" || host="$OPSBENCH_FALLBACK_HOST" ;;
     esac
-    # Safari and the other WebKit browsers do not open *.localhost names.
-    if [ "$OS" = Darwin ] && [ "$host" != "${host%.localhost}" ]; then
+    # Safari and the other WebKit browsers do not open *.localhost names; Chrome and Edge do.
+    if [ "$OS" = Darwin ] && [ "$host" != "${host%.localhost}" ] && [ -z "$(mac_browser_app)" ]; then
         case "$(mac_default_browser)" in
             ''|com.apple.safari*|com.duckduckgo.*|com.kagi.*) host=localhost ;;
         esac
@@ -2596,7 +2631,16 @@ port_of_env() {
 open_url() {
     log "opening $1"
     case "$OS" in
-        Darwin) with_timeout 30 open "$1" >>"$LOG" 2>&1 ;;
+        Darwin)
+            local app
+            app=$(mac_browser_app)
+            if [ -n "$app" ]; then
+                log "in $app"
+                with_timeout 30 open -a "$app" "$1" >>"$LOG" 2>&1 || with_timeout 30 open "$1" >>"$LOG" 2>&1
+            else
+                with_timeout 30 open "$1" >>"$LOG" 2>&1
+            fi
+            ;;
         Linux) with_timeout 30 xdg-open "$1" >>"$LOG" 2>&1 ;;
         *) return 1 ;;
     esac
