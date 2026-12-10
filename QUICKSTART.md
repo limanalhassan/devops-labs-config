@@ -34,24 +34,30 @@ The installer will:
 
 1. Check your computer and start Docker Desktop or Rancher Desktop if needed.
 2. Ask you for your **access code** (`github_pat_...` in your email). Hidden as you type.
-3. Ask you for your **licence key** (`eyJ...`). Visible so you can confirm the paste.
-4. Finish setting up the short address `http://opsbench.teach`. On a Mac or Linux you are asked for
-   your computer password once ("Enter your computer password to finish setting up OpsBench"; your
-   computer checks it, the installer never sees it); on Windows one "allow changes" prompt appears.
-   If that cannot be done, the installer carries on and OpsBench opens at `http://opsbench.localhost`
-   instead.
-5. Get OpsBench ready, start it and open it in your browser. Your labs are then prepared in the
+3. Choose the address: `http://opsbench.localhost`. It needs no computer password and no
+   "allow changes" prompt. (When Safari is your Mac's default browser, OpsBench opens at
+   `http://localhost` instead, because Safari does not open `.localhost` names.)
+4. Get OpsBench ready, start it and open it in your browser. Your labs are then prepared in the
    background while you learn (the lab you open first is prepared first). On some computers the
    installer prepares all your labs itself before it opens OpsBench; that takes longer, and the line
    on screen then reads "Getting OpsBench and all its labs ready (this can take a while)...".
-6. Put **OpsBench** and **Stop OpsBench** in your applications, and make OpsBench come back after a
+5. Put **OpsBench** and **Stop OpsBench** in your applications, and make OpsBench come back after a
    restart where that can be done safely.
 
-At the end it shows four lines at most: that OpsBench is ready, how to open it, (only when needed)
-that OpsBench will ask for your licence key when it opens, and where the install log is. Everything
-else it did (the address and why, what it turned on, the folder, how to uninstall) is in that log.
+At the end it shows four lines at most: that OpsBench is ready, how to open it, what to do in your
+browser (for example: log in), and where the install log is. Everything else it did (the address and
+why, what it turned on, the folder, how to uninstall) is in that log.
 
-> **Where do the two values come from?** Both are in the welcome email you received. The first (`eyJ...`) is your licence key. The second (`github_pat_...`) is your access code.
+**Then log in.** When OpsBench opens in your browser, log in with the email address your invitation
+was sent to and the temporary password in that invitation email. OpsBench then asks you to choose your
+own password. Your account works on one computer: this one.
+
+> **Where do the values come from?** The invitation email (sent to the address you log in with) has your temporary password. Your welcome email has the access code (`github_pat_...`).
+
+**Already have a licence key** (a long string starting with `eyJ`)? It still works. On the login page,
+press **Use a licence key instead**, paste the key and press **Activate**. An older version of
+OpsBench, from before accounts, asks for the key during the install instead (visible, so you can
+check the paste).
 
 If the installer stops, it says why, and names a log file: `install.log` in your OpsBench folder, or
 `opsbench-install-<date>.log` in your temporary folder when it stopped early. The window stays open.
@@ -81,28 +87,33 @@ there yet, open it from your applications and it starts itself.
 **To stop OpsBench**, open **Stop OpsBench**. Your progress is kept. Open OpsBench again whenever you
 want to carry on.
 
-A new licence key later on goes into the app itself: open the licence dialog, paste it and press
-**Activate**.
+**Open OpsBench from its icon, not by hand.** Each time it starts, the icon passes OpsBench a code
+made from this computer's own id (a one-way scramble: the id itself never leaves the computer), and
+your account needs it. If you started OpsBench some other way and the page says "Start OpsBench from
+the OpsBench app", open it from its icon once.
+
+If you use a licence key, a new key later on goes into the app itself: open the licence dialog,
+paste it and press **Activate**.
 
 ---
 
 ## FAQ
 
-**Can I pre-fill the values instead of being prompted?** Yes. Create a file at `~/opsbench/.env` (`%USERPROFILE%\opsbench\.env` on Windows) with these two lines before running the installer:
+**Can I pre-fill the values instead of being prompted?** Yes. Create a file at `~/opsbench/.env` (`%USERPROFILE%\opsbench\.env` on Windows) with this line before running the installer:
 
 ```ini
-DEVOPS_LABS_LICENSE_KEY=<your eyJ... key>
 GHCR_TOKEN=<your github_pat_... token>
 ```
 
+If you use a licence key instead of an account, add a second line, `DEVOPS_LABS_LICENSE_KEY=<your eyJ... key>`.
 The installer will skip the prompts for any value it finds in that file. Useful for scripted or unattended installs.
 
-**I don't have an email with the two values.** Email support@opsbench.fun.
+**I don't have the invitation or the access code.** Email support@opsbench.fun.
 
 **Can I run everything inside a company VPN / proxy / firewall?** Yes, as long as Docker can reach `ghcr.io` and the installer can reach `raw.githubusercontent.com`. If your IT blocks either, ask them to allow those two hostnames.
 
-**I want to update to the latest version.** Run the installer again (step 2). It keeps your key, your
-port and your progress.
+**I want to update to the latest version.** Run the installer again (step 2). It keeps your login (or
+your licence key), your port and your progress.
 
 **I already have an older version.** Run the installer again (step 2). It asks you to pick one of
 three: **1** upgrade and keep everything (press Enter), **2** clean up the old install and install
@@ -113,8 +124,8 @@ not in the folder, so it is found even if the old folder is gone. If your old li
 works, OpsBench asks for the new one when it opens.
 
 **I want to remove OpsBench.** Run the installer with `--uninstall`. It removes the OpsBench apps or
-shortcuts, the friendly name and the start-at-login it turned on, and asks before deleting your
-progress:
+shortcuts, the start-at-login it turned on and the `opsbench.teach` name an older version added, and
+asks before deleting your progress:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/limanalhassan/devops-labs-config/main/install.sh | bash -s -- --uninstall
@@ -137,7 +148,10 @@ These commands do by hand what the OpsBench app does for you. Run them in the Op
 
 ```
 docker compose stop      # what Stop OpsBench does
-docker compose up -d     # what OpsBench does when it starts
+docker compose up -d     # starts OpsBench, but without this computer's id
 docker compose ps
 docker compose logs api | tail -40
 ```
+
+After `docker compose up -d` by hand, open OpsBench from its icon once: that gives it this computer's
+id again, which your account needs.
