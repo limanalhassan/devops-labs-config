@@ -1132,6 +1132,7 @@ OLD_DIR_GONE=""     # the folder the app container was started from, when that i
 HAS_VOLUME=0        # 1 when the data volume (progress and licence state) exists
 REINSTALL_MODE=new  # new | upgrade | clean | wipe
 BACKUP_FILE=""
+STOPPED_FOR_COPY="" # the old app containers stopped for the safety copy (started again if it fails)
 CARRY_KEY=""
 CARRY_TOKEN=""
 CARRY_STATE=""
@@ -1535,17 +1536,19 @@ find_old_install_id() {
 }
 
 # Remove the lab containers the old app started: label devops-labs.lab AND this install's id. Labs
-# of any other OpsBench on this computer carry another id and are never listed. $1 = networks also
-# removes this install's lab networks (needed only when the progress is deleted too: the new app
-# then has a new id and would never clean them up; otherwise the app does it when it starts, with
-# the lab's scratch volumes).
+# of any other OpsBench on this computer carry another id and are never listed. -v takes the
+# containers' unnamed volumes with them, as the app does when a lab ends. $1 = networks also removes
+# this install's lab networks and the labs' scratch volumes (needed only when the progress is
+# deleted too: the new app then has a new id and would never clean them up; otherwise the app does
+# it when it starts). A scratch volume carries the same two labels; the data volume carries neither,
+# and a volume rm without force is refused while anything still uses it.
 remove_own_labs() {
-    local ids nets net
+    local ids nets net vols vol gone=0
     [ -n "$OLD_INSTALL_ID" ] || return 0
     ids=$(docker_quiet 30 ps -aq --filter "label=$LAB_LABEL" --filter "label=$INSTALL_LABEL=$OLD_INSTALL_ID")
     if [ -n "$ids" ]; then
         # shellcheck disable=SC2086 # one id per word, on purpose
-        with_timeout 300 docker rm -f $ids >/dev/null 2>&1 || true
+        with_timeout 300 docker rm -f -v $ids >/dev/null 2>&1 || true
         note "Removed $(printf '%s\n' "$ids" | wc -l | tr -d ' ') old lab container(s)."
     fi
     [ "${1:-}" = networks ] || return 0
@@ -1553,6 +1556,50 @@ remove_own_labs() {
     for net in $nets; do
         with_timeout 30 docker network rm "$net" >/dev/null 2>&1 || true
     done
+    vols=$(docker_quiet 30 volume ls -q --filter "label=$LAB_LABEL" --filter "label=$INSTALL_LABEL=$OLD_INSTALL_ID")
+    for vol in $vols; do
+        [ "$vol" = "$DATA_VOLUME" ] && continue
+        if with_timeout 60 docker volume rm "$vol" >/dev/null 2>&1; then
+            gone=$((gone + 1))
+        fi
+    done
+    [ "$gone" -gt 0 ] && note "Removed $gone old lab scratch volume(s)."
+    return 0
+}
+
+# The safety copy is made with the old app stopped, so nothing writes to the progress while it is
+# read. Only the old app containers that were running are stopped (not removed), and start_old_app
+# starts them again when the copy fails, so a failed copy still changes nothing.
+stop_old_app() {
+    local running id
+    STOPPED_FOR_COPY=""
+    [ -n "$OLD_CONTAINERS" ] || return 0
+    running=" $(docker_quiet 30 ps -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" | tr '\n' ' ') "
+    for id in $OLD_CONTAINERS; do
+        case "$running" in
+            *" $id "*) STOPPED_FOR_COPY="${STOPPED_FOR_COPY:+$STOPPED_FOR_COPY }$id" ;;
+        esac
+    done
+    [ -n "$STOPPED_FOR_COPY" ] || return 0
+    # shellcheck disable=SC2086 # one id per word, on purpose
+    if with_timeout 120 docker stop $STOPPED_FOR_COPY >/dev/null 2>&1; then
+        note "Stopped the old app for the copy of the progress: $STOPPED_FOR_COPY"
+    else
+        note "docker stop $STOPPED_FOR_COPY failed; the copy is made while it runs."
+    fi
+    return 0
+}
+
+start_old_app() {
+    [ -n "$STOPPED_FOR_COPY" ] || return 0
+    # shellcheck disable=SC2086 # one id per word, on purpose
+    if with_timeout 120 docker start $STOPPED_FOR_COPY >/dev/null 2>&1; then
+        note "Started the old app again: $STOPPED_FOR_COPY"
+    else
+        note "docker start $STOPPED_FOR_COPY failed"
+    fi
+    STOPPED_FOR_COPY=""
+    return 0
 }
 
 # Stop and remove the old app container and its own lab containers, the old launcher, login item
@@ -1560,7 +1607,8 @@ remove_own_labs() {
 clean_old_install() {
     local target="$1" nets net
     say "Cleaning up the old install"
-    find_old_install_id
+    # Read before the safety copy, while the old app still ran; read again only when it was not found.
+    [ -n "$OLD_INSTALL_ID" ] || find_old_install_id
     if [ -n "$OLD_CONTAINERS" ]; then
         # shellcheck disable=SC2086 # one id per word, on purpose
         if with_timeout 180 docker rm -f $OLD_CONTAINERS >/dev/null 2>&1; then
@@ -1629,7 +1677,12 @@ apply_reinstall_mode() {
         clean|wipe)
             target=$(clean_target)
             read_carry_over "$OLD_DIR"
+            # The install id is read from inside the old app while it still runs; then it is stopped
+            # so the copy is complete (OPSB-63).
+            find_old_install_id
+            stop_old_app
             backup_progress "$target" \
+                || { start_old_app; false; } \
                 || fail "The copy of your progress could not be made, so nothing was changed. Run the installer again and choose 1 (upgrade and keep everything), or email $SUPPORT."
             clean_old_install "$target"
             [ "$REINSTALL_MODE" = wipe ] && delete_data_volume

@@ -696,6 +696,7 @@ $script:OldDirGone = ""       # the folder the app container was started from, w
 $script:HasVolume = $false
 $script:ReinstallMode = "new" # new | upgrade | clean | wipe
 $script:BackupFile = ""
+$script:StoppedForCopy = @()  # the old app containers stopped for the safety copy (started again if it fails)
 $script:CarryKey = ""
 $script:CarryToken = ""
 # The access code docker login accepted in this run; Write-Env saves it in .env (issue #92).
@@ -736,6 +737,30 @@ function Get-OpsBenchImages {
         }
     }
     return $out
+}
+
+# After the downloads: remove the old copy of each OpsBench image that a download replaced (OPSB-21).
+# $before is Get-OpsBenchImages from before the downloads. A copy is removed only when the same
+# repository and tag now point at a different id, the old id has no name left (nobody kept it as a
+# backup), and no container uses it (docker refuses then; force is never used). Never a `docker image
+# prune`: that would also clear the learner's own unused images. Offline, quiet on screen, counted
+# in the log. Same rule as remove_replaced_copies in install.sh.
+function Remove-ReplacedCopies ($before) {
+    $ErrorActionPreference = 'Continue'
+    $after = @(Get-OpsBenchImages)
+    $removed = 0
+    $kept = 0
+    foreach ($img in @($before)) {
+        # A row with no tag is already an old copy: only a tag a download moved counts.
+        if (-not $img -or -not $img.Id -or $img.Tag -eq '<none>') { continue }
+        $now = $after | Where-Object { $_.Repo -ceq $img.Repo -and $_.Tag -ceq $img.Tag } | Select-Object -First 1
+        if (-not $now -or -not $now.Id -or $now.Id -eq $img.Id) { continue }
+        $names = (docker image inspect --format '{{len .RepoTags}}' $img.Id 2>$null | Out-String).Trim()
+        if ($names -ne '0') { continue }
+        docker image rm $img.Id 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) { $removed++ } else { $kept++ }
+    }
+    Note "Old lab copies: $removed removed, $kept kept (in use, or docker did not remove them)"
 }
 
 # Finds an older OpsBench however it was started: its app container through Docker's own labels
@@ -920,23 +945,55 @@ function Find-OldInstallId {
 }
 
 # Remove the lab containers the old app started: label devops-labs.lab AND this install's id. Labs
-# of any other OpsBench on this computer carry another id and are never listed. -Networks also
-# removes this install's lab networks (needed only when the progress is deleted too: the new app
-# then has a new id and would never clean them up; otherwise the app does it when it starts, with
-# the lab's scratch volumes).
+# of any other OpsBench on this computer carry another id and are never listed. -v takes the
+# containers' unnamed volumes with them, as the app does when a lab ends. -Networks also removes
+# this install's lab networks and the labs' scratch volumes (needed only when the progress is
+# deleted too: the new app then has a new id and would never clean them up; otherwise the app does
+# it when it starts). A scratch volume carries the same two labels; the data volume carries neither,
+# and a volume rm without force is refused while anything still uses it.
 function Remove-OwnLabs ([switch]$Networks) {
     $ErrorActionPreference = 'Continue'
     if (-not $script:OldInstallId) { return }
     $own = "label=$InstallLabel=$($script:OldInstallId)"
     $labs = @(docker ps -aq --filter "label=$LabLabel" --filter $own 2>$null | Where-Object { $_ })
     if ($labs.Count -gt 0) {
-        docker rm -f @($labs) 2>&1 | Out-Null
+        docker rm -f -v @($labs) 2>&1 | Out-Null
         Note "Removed $($labs.Count) old lab container(s)."
     }
     if (-not $Networks) { return }
     foreach ($n in @(docker network ls -q --filter "label=$LabLabel" --filter $own 2>$null | Where-Object { $_ })) {
         docker network rm $n 2>&1 | Out-Null
     }
+    $vols = 0
+    foreach ($v in @(docker volume ls -q --filter "label=$LabLabel" --filter $own 2>$null | Where-Object { $_ })) {
+        if ("$v" -eq $DataVolume) { continue }
+        docker volume rm $v 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) { $vols++ }
+    }
+    if ($vols -gt 0) { Note "Removed $vols old lab scratch volume(s)." }
+}
+
+# The safety copy is made with the old app stopped, so nothing writes to the progress while it is
+# read. Only the old app containers that were running are stopped (not removed), and Start-OldApp
+# starts them again when the copy fails, so a failed copy still changes nothing.
+function Stop-OldApp {
+    $ErrorActionPreference = 'Continue'
+    $script:StoppedForCopy = @()
+    if ($script:OldContainers.Count -eq 0) { return }
+    $running = @(docker ps -q --filter "label=com.docker.compose.project=$ComposeProject" 2>$null | Where-Object { $_ })
+    foreach ($id in $script:OldContainers) { if ($running -contains $id) { $script:StoppedForCopy += $id } }
+    if ($script:StoppedForCopy.Count -eq 0) { return }
+    docker stop @($script:StoppedForCopy) 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { Note "Stopped the old app for the copy of the progress." }
+    else { Note "docker stop of the old app failed; the copy is made while it runs." }
+}
+
+function Start-OldApp {
+    $ErrorActionPreference = 'Continue'
+    if ($script:StoppedForCopy.Count -eq 0) { return }
+    docker start @($script:StoppedForCopy) 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { Note "Started the old app again." } else { Note "docker start of the old app failed." }
+    $script:StoppedForCopy = @()
 }
 
 # An image already on this computer to make the safety copy with: the old app's own image, else any
@@ -1161,7 +1218,12 @@ function Invoke-ReinstallMode {
         { $_ -in 'clean', 'wipe' } {
             $target = Get-CleanTarget
             Read-CarryOver $script:OldDir
+            # The install id is read from inside the old app while it still runs; then it is stopped
+            # so the copy is complete (OPSB-63).
+            Find-OldInstallId
+            Stop-OldApp
             if (-not (Backup-Progress $target)) {
+                Start-OldApp
                 Fail "The copy of your progress could not be made, so nothing was changed. Run the installer again and choose 1 (upgrade and keep everything), or email $Support."
             }
             Clear-OldInstall $target
@@ -1686,6 +1748,8 @@ function Start-Stack {
     # here, as before. The engine's raw output (image names, megabytes) goes to the log; the screen
     # shows one line.
     $preload = ($env:DEVOPS_LABS_PRELOAD_LABS -eq '1')
+    # What is here before the downloads, so the copies they replace can be removed afterwards (OPSB-21).
+    $imagesBefore = @(Get-OpsBenchImages)
     if (-not $preload -and -not (Test-AppCanFetchLabs)) {
         $preload = $true
         Note "The app cannot be counted on to sign in with the access code (none in .env, compose.yaml does not pass it on, or .env pins an app version), and the engine keeps its ghcr.io sign-in where the app cannot read it (a credential store, or no entry in .docker\config.json), so the installer fetches every lab image itself."
@@ -1738,19 +1802,8 @@ function Start-Stack {
                 }
             }
 
-            # Reclaim disk from the previous version's now-untagged image layers.
-            # `docker compose pull` replaces tags in place, leaving the OLD layers
-            # dangling (no tag, no running container). After a few upgrades a
-            # customer accumulates 10-20 GB of these. `image prune -f` only
-            # touches dangling images; it never removes a tagged image or
-            # anything a container is using, so it's safe to run every install.
-            $pruneOutput = (docker image prune -f 2>&1 | Out-String)
-            if ($pruneOutput -match 'Total reclaimed space:\s+(.+)') {
-                $reclaimed = $Matches[1].Trim()
-                if ($reclaimed -and $reclaimed -ne '0B') {
-                    Note "Reclaimed $reclaimed of disk from old image layers."
-                }
-            }
+            # Free the disk the replaced versions used (OPSB-21): only OpsBench's own old copies.
+            Remove-ReplacedCopies $imagesBefore
         } finally {
             $ErrorActionPreference = $savedPreference
         }
@@ -2554,6 +2607,100 @@ function Invoke-SelfTest {
     Step 'json-read' {
         $j = '{"AutoStart": true, "a": {"b": {"c": {"d": [1, 2, {"e": 3}]}}}}' | ConvertFrom-Json
         ($j.AutoStart -eq $true) -and ($j.a.b.c.d[2].e -eq 3)
+    }
+    # The image clean-up after a download (OPSB-21), against a stand-in for docker defined in this
+    # step only (PowerShell finds a function before a program of the same name): nothing in Docker
+    # is read or changed.
+    Step 'replaced-copies-only' {
+        $p = $ImagePrefix
+        $script:StubLs = @(
+            "${p}api|0|sha256:a1", "${p}workspace-python|1|sha256:b1", "${p}gitea|1|sha256:c1",
+            "${p}k3s|1|sha256:f1", "${p}nginx|1|sha256:g1", "${p}old|<none>|sha256:d1",
+            "myapp|old|sha256:e1", "myapp|<none>|sha256:e2"
+        )
+        # Names left on each id after the download; in use: docker refuses to remove it.
+        $script:StubNames = @{ 'sha256:a1' = '0'; 'sha256:b1' = '1'; 'sha256:f1' = '0'; 'sha256:d1' = '0'; 'sha256:e1' = '0'; 'sha256:e2' = '0' }
+        $script:StubInUse = @('sha256:f1')
+        $script:StubCalls = @()
+        function docker {
+            $a = @($args | ForEach-Object { "$_" })
+            $script:StubCalls += ($a -join ' ')
+            $global:LASTEXITCODE = 0
+            if ($a[0] -eq 'image' -and $a[1] -eq 'ls') { $script:StubLs; return }
+            if ($a[0] -eq 'image' -and $a[1] -eq 'inspect') { $script:StubNames[$a[-1]]; return }
+            if ($a[0] -eq 'image' -and $a[1] -eq 'rm') { if ($script:StubInUse -contains $a[-1]) { $global:LASTEXITCODE = 1 }; return }
+            $global:LASTEXITCODE = 1
+        }
+        $before = @(Get-OpsBenchImages)
+        if ($before.Count -ne 6) { return "Get-OpsBenchImages listed $($before.Count) images, not the 6 OpsBench ones" }
+        # The download: api:0, workspace-python:1 and k3s:1 now point at new ids; gitea:1 is unchanged;
+        # nginx:1 is gone from the list (its old id is not touched).
+        $script:StubLs = @(
+            "${p}api|0|sha256:a2", "${p}api|<none>|sha256:a1", "${p}workspace-python|1|sha256:b2",
+            "${p}workspace-python|backup|sha256:b1", "${p}gitea|1|sha256:c1", "${p}k3s|1|sha256:f2",
+            "${p}k3s|<none>|sha256:f1", "${p}old|<none>|sha256:d1", "myapp|old|sha256:e1", "myapp|<none>|sha256:e2"
+        )
+        $script:StubCalls = @()
+        Remove-ReplacedCopies $before
+        $rm = @($script:StubCalls | Where-Object { $_ -like 'image rm *' })
+        $want = @('image rm sha256:a1', 'image rm sha256:f1')
+        $calls = $script:StubCalls -join ' / '
+        Remove-Variable -Scope Script -Name StubLs, StubNames, StubInUse, StubCalls -ErrorAction SilentlyContinue
+        if (($rm -join ',') -ne ($want -join ',')) { return "removed '$($rm -join ', ')', expected '$($want -join ', ')'" }
+        if ($calls -match '(^|\s)(-f|--force)(\s|$)|prune') { return "force or prune was used: $calls" }
+        if ($calls -match 'sha256:e') { return "the learner's own image was looked at: $calls" }
+        $t = [IO.File]::ReadAllText($script:RunLog)
+        if (-not $t.Contains('Old lab copies: 1 removed, 1 kept')) { return "the log does not count 1 removed, 1 kept" }
+        $true
+    }
+    Step 'choice-3-removes-own-lab-volumes' {
+        $savedId = $script:OldInstallId
+        $script:OldInstallId = '11111111-2222-3333-4444-555555555555'
+        $script:StubCalls = @()
+        function docker {
+            $a = @($args | ForEach-Object { "$_" })
+            $script:StubCalls += ($a -join ' ')
+            $global:LASTEXITCODE = 0
+            if ($a[0] -eq 'ps') { 'lab1'; return }
+            if ($a[0] -eq 'network' -and $a[1] -eq 'ls') { 'net1'; return }
+            if ($a[0] -eq 'volume' -and $a[1] -eq 'ls') { 'lab-abc-home'; $DataVolume; return }
+        }
+        Remove-OwnLabs
+        $plain = @($script:StubCalls)
+        $script:StubCalls = @()
+        Remove-OwnLabs -Networks
+        $wipe = @($script:StubCalls)
+        Remove-Variable -Scope Script -Name StubCalls -ErrorAction SilentlyContinue
+        $script:OldInstallId = $savedId
+        $own = "label=$InstallLabel=11111111-2222-3333-4444-555555555555"
+        if (@($plain | Where-Object { $_ -like 'volume*' -or $_ -like 'network*' }).Count -gt 0) { return "without -Networks it touched networks or volumes: $($plain -join ' / ')" }
+        if (-not ($plain -contains 'rm -f -v lab1')) { return "the lab container was not removed with its unnamed volumes: $($plain -join ' / ')" }
+        $ls = @($wipe | Where-Object { $_ -like 'volume ls *' })
+        if ($ls.Count -ne 1 -or -not $ls[0].Contains("label=$LabLabel") -or -not $ls[0].Contains($own)) { return "volumes not listed by both labels: $($ls -join ' / ')" }
+        $vrm = @($wipe | Where-Object { $_ -like 'volume rm *' })
+        if (($vrm -join ',') -ne 'volume rm lab-abc-home') { return "volume removals: '$($vrm -join ', ')'" }
+        $true
+    }
+    Step 'old-app-stopped-for-the-copy' {
+        $saved = $script:OldContainers
+        $script:OldContainers = @('app1', 'app2')
+        $script:StubCalls = @()
+        function docker {
+            $a = @($args | ForEach-Object { "$_" })
+            $script:StubCalls += ($a -join ' ')
+            $global:LASTEXITCODE = 0
+            if ($a[0] -eq 'ps') { 'app1'; 'other'; return }
+        }
+        Stop-OldApp
+        $stopped = @($script:StoppedForCopy)
+        Start-OldApp
+        $calls = @($script:StubCalls)
+        Remove-Variable -Scope Script -Name StubCalls -ErrorAction SilentlyContinue
+        $script:OldContainers = $saved
+        if (($stopped -join ',') -ne 'app1') { return "stopped '$($stopped -join ', ')', expected only the running app1" }
+        if (-not ($calls -contains 'stop app1') -or -not ($calls -contains 'start app1')) { return "calls: $($calls -join ' / ')" }
+        if (@($calls | Where-Object { $_ -like 'rm*' -or $_ -like '*other*' }).Count -gt 0) { return "removed something or touched another container: $($calls -join ' / ')" }
+        $true
     }
     Step 'port-probe' {
         $free = Get-NextFreePort 39200
