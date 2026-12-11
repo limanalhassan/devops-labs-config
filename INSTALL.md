@@ -68,7 +68,9 @@ $env:DEVOPS_LABS_UNINSTALL = '1'; [Net.ServicePointManager]::SecurityProtocol = 
 ```
 
 It stops OpsBench, removes the OpsBench apps or shortcuts and the start at login it turned on (only
-what it turned on), and asks before deleting your progress. When an older version added the
+what it turned on), and asks before deleting your progress. If you say yes, the saved copies of your
+progress in the `backups` folder are still kept, unless you also say yes when it asks about them.
+When an older version added the
 `# OpsBench` line to the hosts file, it removes that line too; that one step asks for your computer
 password (or shows one Windows "allow changes" prompt) when the system needs it, and you can skip
 it. Docker Desktop or Rancher Desktop stays installed.
@@ -82,13 +84,15 @@ whose folder is gone), it asks what you want:
    in the same folder, and nothing is lost.
 2. **Clean up and install fresh, keeping your progress.** It removes the old OpsBench app, its old
    shortcuts and the files it put in the old folder, then installs fresh into `~/opsbench`
-   (`%USERPROFILE%\opsbench` on Windows). Your progress and licence stay.
+   (`%USERPROFILE%\opsbench` on Windows). Your progress and licence stay, and so do a port or names
+   you set yourself in the old `.env`.
 3. **Remove everything and start over.** The same as 2, and it also deletes your progress. It asks
    you to type `DELETE` first.
 
 Before 2 or 3 removes anything, the installer saves a copy of your progress in the `backups` folder
 inside the new OpsBench folder, and tells you where. If that copy cannot be made, it stops and
-changes nothing. Your progress is kept inside Docker (in a storage area named `devops-labs_data`), not
+changes nothing. The old app is only stopped while the copy is made; it is removed after the new
+version has been downloaded, and if the installer stops before that, the old app is started again. Your progress is kept inside Docker (in a storage area named `devops-labs_data`), not
 in the folder, which is why it survives a clean install. If your old licence key no longer works,
 OpsBench asks for a new one when it opens: paste it and press **Activate**. With no one at the
 keyboard (an unattended install), the installer always takes 1.
@@ -267,7 +271,13 @@ If `kind` is something other than `licensed`, see Troubleshooting below.
 
 ## Updating
 
-The easy way: run the installer again. It keeps your login (or your key), port and progress.
+OpsBench looks for a newer version once a day when there is internet (and when you press **Check for
+updates** in Settings). It never updates by itself: a line at the top of the page says "Update
+available", shows what is new, and offers an **Update** button. Press it when it suits you; any open
+lab ends first and your progress is kept. When the button cannot update your copy (a pinned version,
+or a release that needs the installer), the line shows the installer command instead.
+
+The other way: run the installer again. It keeps your login (or your key), port and progress.
 
 A new PAT lands in your inbox roughly every 90 days. When it does, replace your Docker login by hand:
 
@@ -419,12 +429,9 @@ asking for a key. Paste your key there and press **Activate**: that is all it ne
 - The key is pasted with hidden line breaks (common from email). Open the key in a plain text editor and confirm it's one line.
 - The key was issued for an older version of OpsBench. Keys from before this version no longer work: email support@opsbench.fun for a new one.
 
-### `kind: expired-grace`: subscription has expired
+### `kind: expired-blocked`: the licence has ended
 
-Still working, for 3 days after the expiry date. Email support@opsbench.fun to renew.
-
-### `kind: expired-blocked`: grace is up
-
+There are no grace days: the day after the expiry date the licence stops.
 Every page returns 503 and the app shows the licence screen. Email support@opsbench.fun for a renewed license key, paste it on that screen and press **Activate** (no restart needed).
 
 ### I changed the key in `.env` but the app still shows the old one

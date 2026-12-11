@@ -7,7 +7,10 @@
 #   2b. Finds an older OpsBench (its app container through Docker labels, its folder, its data
 #      volume) and offers: 1 upgrade and keep everything (the default), 2 clean up and install fresh
 #      keeping the progress, 3 remove everything and start over. Before any clean-up it saves a copy
-#      of the progress in <install folder>\backups\.
+#      of the progress in <install folder>\backups\ (with the old app stopped). The old app is only
+#      removed once the new one is downloaded (step 6); if the installer stops before that, the old
+#      app is started again. The learner's own port and names in the old .env are kept. The
+#      uninstall keeps the backups folder unless the learner also chooses to delete it.
 #   3. Downloads compose.yaml and .env.example into %USERPROFILE%\opsbench\ (an older install in
 #      %USERPROFILE%\devops-labs that is upgraded stays there).
 #   4. Asks for your license key, writes .env, picks the port (80 if it can be used).
@@ -697,8 +700,19 @@ $script:HasVolume = $false
 $script:ReinstallMode = "new" # new | upgrade | clean | wipe
 $script:BackupFile = ""
 $script:StoppedForCopy = @()  # the old app containers stopped for the safety copy (started again if it fails)
+# True from the safety copy of a clean reinstall until the old app is removed (Complete-OldCleanUp).
+# The old app stays stopped, not removed, until the new one is downloaded; if the installer stops
+# before that, the main block starts it again (OPSB-63).
+$script:CleanUpPending = $false
+$script:OldAppBack = ""       # after a stop: 'yes' when the old app was started again, 'no' when that failed
 $script:CarryKey = ""
 $script:CarryToken = ""
+# Settings the learner may have set by hand in the old .env, kept by a clean reinstall (OPSB-63).
+# Never printed or logged.
+$script:CarryPort = ""
+$script:CarryPublicHost = ""
+$script:CarryAllowedHosts = ""
+$script:OldStartupShortcut = "" # the Startup shortcut the old state file named (read before its files go)
 # The access code docker login accepted in this run; Write-Env saves it in .env (issue #92).
 $script:AcceptedToken = ""
 $script:CarryState = @()
@@ -906,6 +920,26 @@ function Read-CarryOver ($dir) {
         $v = Get-StateFrom (Join-Path $dir $StateFileName) $k
         if ($v) { $script:CarryState += "$k=$v" }
     }
+    $script:OldStartupShortcut = Get-StateFrom (Join-Path $dir $StateFileName) 'STARTUP_SHORTCUT'
+    Read-CarrySettings $dir
+}
+
+# The port, the name and the extra allowed names in the old .env (OPSB-63). What the old installer
+# put there itself (its state file names it) is left out, so only the learner's own settings move;
+# Setup-FriendlyName adds the installer's names again where they are still needed.
+function Read-CarrySettings ($dir) {
+    $envFile = Join-Path $dir ".env"
+    $stateFile = Join-Path $dir $StateFileName
+    $v = Get-EnvValueFrom $envFile 'DEVOPS_LABS_PORT'
+    $script:CarryPort = if ($v -match '^\d+$') { $v } else { "" }
+    $v = Get-EnvValueFrom $envFile 'DEVOPS_LABS_PUBLIC_HOST'
+    $recorded = Get-StateFrom $stateFile 'PUBLIC_HOST'
+    $script:CarryPublicHost = ""
+    if ($v -and $v -ne $recorded -and $v -ne $OldHostsName -and $v -ne $DefaultPublicHost) { $script:CarryPublicHost = $v }
+    $v = Get-EnvValueFrom $envFile 'DEVOPS_LABS_ALLOWED_HOSTS'
+    $recorded = Get-StateFrom $stateFile 'ALLOWED_HOST'
+    $kept = @("$v".Split(',') | Where-Object { $_ -and $_ -ne $recorded })
+    $script:CarryAllowedHosts = $kept -join ','
 }
 
 function Write-CarryOver {
@@ -920,6 +954,19 @@ function Write-CarryOver {
     foreach ($kv in $script:CarryState) {
         $i = $kv.IndexOf('=')
         Add-State $kv.Substring(0, $i) $kv.Substring($i + 1)
+    }
+    # The learner's own port, name and allowed names from the old .env (the values are never logged).
+    if ($script:CarryPort -and -not (Get-EnvValue 'DEVOPS_LABS_PORT') -and -not $env:DEVOPS_LABS_PORT) {
+        Set-EnvValue 'DEVOPS_LABS_PORT' $script:CarryPort
+        Note "Copied DEVOPS_LABS_PORT from the old install's .env."
+    }
+    if ($script:CarryPublicHost -and -not (Get-EnvValue 'DEVOPS_LABS_PUBLIC_HOST')) {
+        Set-EnvValue 'DEVOPS_LABS_PUBLIC_HOST' $script:CarryPublicHost
+        Note "Copied DEVOPS_LABS_PUBLIC_HOST from the old install's .env."
+    }
+    if ($script:CarryAllowedHosts -and -not (Get-EnvValue 'DEVOPS_LABS_ALLOWED_HOSTS')) {
+        Set-EnvValue 'DEVOPS_LABS_ALLOWED_HOSTS' $script:CarryAllowedHosts
+        Note "Copied DEVOPS_LABS_ALLOWED_HOSTS from the old install's .env."
     }
     # The port the old app was published on, when the new folder does not name one.
     if ($script:OldPort -and -not $env:DEVOPS_LABS_PORT) {
@@ -992,8 +1039,92 @@ function Start-OldApp {
     $ErrorActionPreference = 'Continue'
     if ($script:StoppedForCopy.Count -eq 0) { return }
     docker start @($script:StoppedForCopy) 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0) { Note "Started the old app again." } else { Note "docker start of the old app failed." }
+    if ($LASTEXITCODE -eq 0) { Note "Started the old app again."; $script:OldAppBack = 'yes' }
+    else { Note "docker start of the old app failed."; $script:OldAppBack = 'no' }
     $script:StoppedForCopy = @()
+}
+
+# A clean reinstall into the old folder (OPSB-63): the old settings files are copied to a private
+# folder before the new .env is written, and put back if the installer stops before the new app is
+# here, so the old app and its shortcuts work as before. The copy is never printed.
+$OldSettingsFiles = @('.env', 'compose.yaml', $StateFileName)
+$script:SavedOldSettings = ""
+function Save-OldSettings ($dir) {
+    $keep = Join-Path $dir '.opsbench-before-reinstall'
+    Remove-TreeNoFollow $keep
+    try {
+        New-Item -ItemType Directory -Force -Path $keep | Out-Null
+        foreach ($f in $OldSettingsFiles) {
+            $item = Get-Item -LiteralPath (Join-Path $dir $f) -Force -ErrorAction SilentlyContinue
+            if ($item -and -not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                [IO.File]::Copy($item.FullName, (Join-Path $keep $f), $true)
+            }
+        }
+    } catch {
+        # A copy that could not be finished is not left behind (it may hold the old .env).
+        Remove-TreeNoFollow $keep
+        return $false
+    }
+    $script:SavedOldSettings = $keep
+    Note "Kept a private copy of the old settings in $keep until the new version is in place."
+    return $true
+}
+
+# Only what must not be read by the new install: the settings (.env, .env.example) and the state
+# file. A .env holding a licence key that could not be carried over stays (as Remove-OldFolderFiles).
+function Remove-OldSettingsFiles ($dir) {
+    foreach ($f in @('.env', '.env.example', $StateFileName)) {
+        $p = Join-Path $dir $f
+        if ($f -eq '.env' -and -not $script:CarryKey -and (Test-Path $p) -and (Select-String -Path $p -Pattern 'DEVOPS_LABS_LICENSE_KEY\s*=\s*\S' -Quiet -ErrorAction SilentlyContinue)) { continue }
+        $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        if ($item -and -not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and (Test-OpsBenchFile $p $f)) {
+            Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# The installer stopped before the new app was here: the old settings go back where they were.
+function Restore-OldSettings {
+    $keep = $script:SavedOldSettings
+    if (-not $keep -or -not (Test-Path -LiteralPath $keep)) { return }
+    $dir = Split-Path $keep -Parent
+    foreach ($f in $OldSettingsFiles) {
+        $src = Join-Path $keep $f
+        if (-not (Test-Path -LiteralPath $src)) { continue }
+        # Never written through a link.
+        $dest = Get-Item -LiteralPath (Join-Path $dir $f) -Force -ErrorAction SilentlyContinue
+        if ($dest -and ($dest.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        try { [IO.File]::Copy($src, (Join-Path $dir $f), $true) } catch { }
+    }
+    Remove-TreeNoFollow $keep
+    $script:SavedOldSettings = ""
+    Note "Put the old settings back."
+}
+
+# The destructive half of a clean reinstall, run by Start-Stack only once the new app has been
+# downloaded (OPSB-63): until then the old app is only stopped, and a failure starts it again.
+function Complete-OldCleanUp {
+    if (-not $script:CleanUpPending) { return }
+    Clear-OldInstall $script:InstallDir
+    if ($script:ReinstallMode -eq 'wipe') { Remove-DataVolume }
+    # The new app is here: the copy of the old settings is no longer needed.
+    if ($script:SavedOldSettings) { Remove-TreeNoFollow $script:SavedOldSettings; $script:SavedOldSettings = "" }
+    $script:CleanUpPending = $false
+    # The old app containers are gone now: nothing to start again.
+    $script:StoppedForCopy = @()
+}
+
+# The installer stopped (a failure) while the old app was stopped for a clean reinstall: start it
+# again, so OpsBench is not left stopped until the installer runs again (OPSB-63).
+function Restore-OldApp {
+    if ($script:CleanUpPending) { try { Restore-OldSettings } catch { } }
+    if ($script:StoppedForCopy.Count -eq 0) { return }
+    try { Start-OldApp } catch { $script:OldAppBack = 'no' }
+    if ($script:OldAppBack -eq 'yes') {
+        Show-Line "    Your old OpsBench is running again, with your progress. You can keep using it and run the installer again later."
+    } else {
+        Show-Line "    Your old OpsBench could not be started again. Open it with the OpsBench shortcut, or run the installer again."
+    }
 }
 
 # An image already on this computer to make the safety copy with: the old app's own image, else any
@@ -1151,7 +1282,12 @@ function Clear-OldInstall ($target) {
     Find-OldInstallId
     if ($script:OldContainers.Count -gt 0) {
         docker rm -f @($script:OldContainers) 2>&1 | Out-Null
-        if ($LASTEXITCODE -eq 0) { Note "Removed the old app container(s)."; Ok "Stopped the old OpsBench." }
+        if ($LASTEXITCODE -eq 0) {
+            Note "Removed the old app container(s)."
+            # Gone for good: nothing for Restore-OldApp to start again if the installer stops now.
+            $script:StoppedForCopy = @()
+            Ok "Stopped the old OpsBench."
+        }
         else { Note "docker rm -f of the old app container failed"; Warn "The old OpsBench could not be stopped; the new one replaces it." }
     }
     if ($script:ReinstallMode -eq 'wipe') { Remove-OwnLabs -Networks } else { Remove-OwnLabs }
@@ -1167,6 +1303,9 @@ function Clear-OldInstall ($target) {
     Invoke-Optional "Removing the old Startup shortcut" {
         $startup = ""
         if ($script:OldDir) { $startup = Get-StateFrom (Join-Path $script:OldDir $StateFileName) 'STARTUP_SHORTCUT' }
+        # Read by Read-CarryOver, for when the old state file is already gone (a clean reinstall into
+        # the old folder empties it before the download).
+        if (-not $startup) { $startup = $script:OldStartupShortcut }
         $mine = ""
         if ($StartupDir) { $mine = Join-Path $StartupDir $StartupShortcutName }
         foreach ($s in @($startup, $mine)) {
@@ -1180,7 +1319,14 @@ function Clear-OldInstall ($target) {
             }
         }
     }
-    if ($script:OldDir) { Invoke-Optional "Removing the old folder's files" { Remove-OldFolderFiles $script:OldDir $target } }
+    # The old folder's files, unless it is the new install folder (emptied before the download).
+    if ($script:OldDir -and -not (Test-SameFolder $script:OldDir $target)) { Invoke-Optional "Removing the old folder's files" { Remove-OldFolderFiles $script:OldDir $target } }
+}
+
+# Do two paths name the same existing folder?
+function Test-SameFolder ($a, $b) {
+    if (-not $a -or -not $b -or -not (Test-Path $a) -or -not (Test-Path $b)) { return $false }
+    try { return ((Resolve-Path $a).Path.TrimEnd('\', '/') -eq (Resolve-Path $b).Path.TrimEnd('\', '/')) } catch { return $false }
 }
 
 function Remove-DataVolume {
@@ -1226,8 +1372,26 @@ function Invoke-ReinstallMode {
                 Start-OldApp
                 Fail "The copy of your progress could not be made, so nothing was changed. Run the installer again and choose 1 (upgrade and keep everything), or email $Support."
             }
-            Clear-OldInstall $target
-            if ($script:ReinstallMode -eq 'wipe') { Remove-DataVolume }
+            # The old app stays stopped but is not removed yet: signing in and downloading come first,
+            # and if one of them fails the old app is started again (Restore-OldApp, main block).
+            # Complete-OldCleanUp removes it, and in choice 3 the progress, once the new app is here.
+            $script:CleanUpPending = $true
+            # Installing fresh into the old folder: only its settings go now (a fresh .env is written
+            # below), after a private copy is kept. compose.yaml, the launcher and the icons stay until
+            # the new install writes over them, so the old app, if it is started again, still has
+            # everything it uses (Restore-OldSettings puts the copy back).
+            # Never in the profile folder itself, a whole drive or a source checkout: nothing is removed
+            # from those (as Remove-OldFolderFiles).
+            $oldTrim = "$($script:OldDir)".TrimEnd('\', '/')
+            $ownFolder = ($oldTrim -ne "$env:USERPROFILE".TrimEnd('\', '/')) -and ($oldTrim -notmatch '^[A-Za-z]:$')
+            if ($script:OldDir -and $ownFolder -and (Test-SameFolder $script:OldDir $target) -and -not (Test-InSourceCheckout $script:OldDir)) {
+                if (-not (Save-OldSettings $script:OldDir)) {
+                    Start-OldApp
+                    $script:CleanUpPending = $false
+                    Fail "OpsBench could not keep a copy of its old settings, so nothing was changed. Run the installer again and choose 1 (upgrade and keep everything), or email $Support."
+                }
+                Remove-OldSettingsFiles $script:OldDir
+            }
             Use-InstallDir $target -Reset
             Write-CarryOver
             Note "Installing fresh in $($script:InstallDir)"
@@ -1699,7 +1863,7 @@ function Use-LicenseKind ($status, $port) {
         # is how a reinstall that carried over an older key ends, and the progress is safe.
         "no-key"          { $script:LicenseNote = "OpsBench needs your licence key: it asks for it when it opens. Paste the key you were emailed and press Activate. No key yet? Email $Support."; Note $script:LicenseNote }
         "refused"         { $script:LicenseNote = "Your licence key was not accepted (keys from before this version no longer work). OpsBench asks for a key when it opens: paste the new key you were emailed and press Activate. No new key yet? Email $Support."; Note $script:LicenseNote }
-        "expired-grace"   { Warn "Your licence has expired. OpsBench keeps working for 3 more days; email $Support to renew." }
+        "expired-grace"   { Warn "Your licence has expired. Email $Support to renew." }  # older apps only: no grace days now
         "expired-blocked" { Stop-AndFail "Your licence has expired. Email $Support to renew it, then paste the new key into OpsBench (or put it in $InstallDir\.env) and run the installer again." }
         # OpsBench accounts (docs/ACCOUNTS_DESIGN.md 4): OpsBench is ready, the page in the browser
         # explains the rest. None of these stops OpsBench.
@@ -1775,6 +1939,9 @@ function Start-Stack {
                 Fail "OpsBench could not be fetched. Check the internet connection and the free space on this computer, then run the installer again (what was already fetched is kept). If the install log says 'unauthorized' or 'denied', the access code was refused: put the newest one from your email in $InstallDir\.env as GHCR_TOKEN=, or delete that line and run the installer again to paste it."
             }
             if (-not $preload) { Update-PresentLabs }
+            # A clean reinstall removes the old app (stopped since the safety copy) only now that the
+            # new one is here (OPSB-63).
+            Complete-OldCleanUp
             Note "Starting the stack"
             # --force-recreate: a previous install may have left an api container
             # around with a stale port mapping OR an older image id. Without
@@ -1849,13 +2016,15 @@ function Start-Stack {
             if ($status.accounts -eq $true) {
                 Warn "This computer's id could not be read, so logging in to an OpsBench account does not work here yet. If you have a licence key, paste it below; if not, press Enter and email $Support."
             }
-            # Where no question can be asked (PowerShell started with -NonInteractive), Read-Host throws:
-            # stop OpsBench and say what to do, as install.sh does with no terminal.
+            # Where no question can be asked (PowerShell started with -NonInteractive), Read-Host throws.
+            # OpsBench then keeps running: it asks for the key itself when it opens, and a key pasted
+            # there is kept with the progress (OPSB-63). Use-LicenseKind below says so.
             $key = $null
             $canAsk = $true
             try { $key = Read-Host "    Paste the licence key you were emailed (it starts with eyJ)" } catch { $canAsk = $false }
             if (-not $canAsk) {
-                Stop-AndFail "Your licence key is needed, and there is no window to ask for it. Put it in $InstallDir\.env as DEVOPS_LABS_LICENSE_KEY=... and run the installer again."
+                Note "No window to ask for the licence key in: OpsBench asks for it when it opens."
+                break
             }
             Save-LicenseKey $key
             if ("$key".Trim()) {
@@ -2321,6 +2490,13 @@ function Finish {
 
 # ---- uninstall ---------------------------------------------------------------------------------
 
+# Does <dir>\backups (a real folder, not a link) hold any saved copy of the progress?
+function Test-HasBackups ($dir) {
+    $b = Get-Item -LiteralPath (Join-Path $dir 'backups') -Force -ErrorAction SilentlyContinue
+    if (-not $b -or -not $b.PSIsContainer -or ($b.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    return (@(Get-ChildItem -LiteralPath $b.FullName -Force -ErrorAction SilentlyContinue).Count -gt 0)
+}
+
 function Uninstall-OpsBench {
     # Native tools may write to stderr; under 'Stop' Windows PowerShell 5.1 would end the installer.
     $ErrorActionPreference = 'Continue'
@@ -2332,6 +2508,7 @@ function Uninstall-OpsBench {
         if ($ans -notmatch '^(y|yes)$') { Show-Line "    Nothing was changed."; return }
     }
     $wipe = $false
+    $keepBackups = $false
     $savedPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
@@ -2341,6 +2518,14 @@ function Uninstall-OpsBench {
             try {
                 if ($env:DEVOPS_LABS_UNINSTALL_DELETE_DATA -eq '1' -or (-not $auto -and (Read-Host "    Also delete your progress and lab files? This cannot be undone. [y/N]") -match '^(y|yes)$')) {
                     $wipe = $true
+                    # The saved copies of the progress a clean reinstall made are kept unless the
+                    # learner also says to delete them (OPSB-63).
+                    if (Test-HasBackups $InstallDir) {
+                        $keepBackups = $true
+                        if ($env:DEVOPS_LABS_UNINSTALL_DELETE_BACKUPS -eq '1' -or (-not $auto -and (Test-CanPrompt) -and (Read-Host "    Also delete the saved copies of your progress in $(Join-Path $InstallDir 'backups')? [y/N]") -match '^(y|yes)$')) {
+                            $keepBackups = $false
+                        }
+                    }
                     docker compose down -v 2>&1 | Out-Null
                     Ok "Stopped OpsBench and deleted its data."
                 } else {
@@ -2367,10 +2552,13 @@ function Uninstall-OpsBench {
             Show-Line "    An older OpsBench added the name $OldHostsName to this computer. Windows will ask you to allow removing it. Press Enter to continue or S to skip."
             $allow = -not ((Read-Host "    ") -match '^(s|skip|n|no)$')
         }
+        # The screen says it in plain words; the details (the file and the line) go to the install log.
         if (($direct -or $allow) -and (Invoke-HostsEdit 'remove' $allow)) {
-            Ok "Removed the OpsBench line from $HostsFile"
+            Note "Removed the OpsBench line from $HostsFile"
+            Ok "Removed the name $OldHostsName that an older OpsBench added to this computer."
         } else {
-            Warn "The OpsBench line in $HostsFile was left. To remove it yourself, delete the line ending in '$HostsMarker'."
+            Note "The OpsBench line in $HostsFile was left. To remove it by hand, delete the line ending in '$HostsMarker'."
+            Warn "The name $OldHostsName that an older OpsBench added to this computer was left in place. It does no harm."
         }
     }
 
@@ -2395,6 +2583,12 @@ function Uninstall-OpsBench {
     } elseif ($wipe -and (Test-InSourceCheckout $InstallDir)) {
         # A folder inside a source checkout is someone's project: never delete it.
         Warn "$InstallDir is part of a source checkout, so it was not deleted. Remove OpsBench's files there by hand (compose.yaml, .env, .env.example)."
+    } elseif ($wipe -and $keepBackups) {
+        # Everything but the backups folder; Remove-TreeNoFollow never follows a link.
+        foreach ($c in @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'backups' })) {
+            Remove-TreeNoFollow $c.FullName
+        }
+        Ok "Removed OpsBench's files from $InstallDir. The saved copies of your progress are kept in $(Join-Path $InstallDir 'backups')."
     } elseif ($wipe) {
         Remove-TreeNoFollow $InstallDir
         Ok "Removed $InstallDir"
@@ -2702,6 +2896,112 @@ function Invoke-SelfTest {
         if (@($calls | Where-Object { $_ -like 'rm*' -or $_ -like '*other*' }).Count -gt 0) { return "removed something or touched another container: $($calls -join ' / ')" }
         $true
     }
+    # A clean reinstall that stops before the new app is downloaded starts the old app again; once
+    # the new app is here, the old one is removed and nothing is started again (OPSB-63). Clear-OldInstall
+    # and Remove-DataVolume are stand-ins here, so no shortcut, folder or volume is touched.
+    Step 'old-app-back-after-a-failure' {
+        $saved = $script:OldContainers; $savedMode = $script:ReinstallMode
+        $script:StubCalls = @()
+        function docker {
+            $a = @($args | ForEach-Object { "$_" })
+            $script:StubCalls += ($a -join ' ')
+            $global:LASTEXITCODE = 0
+        }
+        function Clear-OldInstall ($target) { $script:StubCalls += "clear $target" }
+        function Remove-DataVolume { $script:StubCalls += 'volume gone' }
+        # 1. stopped for the copy, then a failure before the download: started again.
+        $script:StoppedForCopy = @('app1'); $script:CleanUpPending = $true; $script:OldAppBack = ''
+        Restore-OldApp
+        $first = @($script:StubCalls); $back = $script:OldAppBack
+        # 2. the download worked: the old app is removed (choice 3: the progress too), and a failure
+        # after that starts nothing.
+        $script:StubCalls = @()
+        $script:StoppedForCopy = @('app1'); $script:CleanUpPending = $true; $script:ReinstallMode = 'wipe'
+        Complete-OldCleanUp
+        Restore-OldApp
+        $second = @($script:StubCalls)
+        # 3. an upgrade (nothing pending, nothing stopped): no call at all.
+        $script:StubCalls = @()
+        $script:CleanUpPending = $false
+        Complete-OldCleanUp
+        Restore-OldApp
+        $third = @($script:StubCalls)
+        Remove-Variable -Scope Script -Name StubCalls -ErrorAction SilentlyContinue
+        $script:OldContainers = $saved; $script:ReinstallMode = $savedMode
+        $script:StoppedForCopy = @(); $script:CleanUpPending = $false; $script:OldAppBack = ''
+        if (($first -join ',') -ne 'start app1' -or $back -ne 'yes') { return "after a failure: calls '$($first -join ' / ')', back '$back'" }
+        if (($second -join ',') -ne "clear $($script:InstallDir),volume gone") { return "after the download: calls '$($second -join ' / ')'" }
+        if ($third.Count -ne 0) { return "an upgrade made calls: $($third -join ' / ')" }
+        $true
+    }
+    # A clean reinstall keeps the port and names the learner set in the old .env, and leaves out the
+    # name the old installer added itself (OPSB-63).
+    Step 'clean-reinstall-keeps-own-settings' {
+        $names = 'DEVOPS_LABS_PORT', 'DEVOPS_LABS_PUBLIC_HOST', 'DEVOPS_LABS_ALLOWED_HOSTS', 'DEVOPS_LABS_LICENSE_KEY', 'GHCR_TOKEN'
+        $savedEnv = @{}
+        foreach ($n in $names) { $savedEnv[$n] = [Environment]::GetEnvironmentVariable($n, 'Process'); [Environment]::SetEnvironmentVariable($n, $null, 'Process') }
+        $savedDir = $script:InstallDir; $savedPort = $script:OldPort; $savedLoaded = $script:LoadedEnvKeys
+        $old = Join-Path $work 'carry-old'; $new = Join-Path $work 'carry-new'
+        New-Item -ItemType Directory -Force -Path $old, $new | Out-Null
+        [IO.File]::WriteAllText((Join-Path $old '.env'), "DEVOPS_LABS_PORT=9123`r`nDEVOPS_LABS_PUBLIC_HOST=mybox.example`r`nDEVOPS_LABS_ALLOWED_HOSTS=a.example,opsbench.teach`r`n")
+        [IO.File]::WriteAllText((Join-Path $old $StateFileName), "ALLOWED_HOST=opsbench.teach`n")
+        $script:OldPort = ''
+        $script:LoadedEnvKeys = @()
+        Read-CarryOver $old
+        $script:InstallDir = $new
+        Write-CarryOver
+        $port = Get-EnvValue 'DEVOPS_LABS_PORT'; $pub = Get-EnvValue 'DEVOPS_LABS_PUBLIC_HOST'; $allowed = Get-EnvValue 'DEVOPS_LABS_ALLOWED_HOSTS'
+        $logText = [IO.File]::ReadAllText($script:RunLog)
+        $script:InstallDir = $savedDir; $script:OldPort = $savedPort; $script:LoadedEnvKeys = $savedLoaded
+        $script:CarryPort = ''; $script:CarryPublicHost = ''; $script:CarryAllowedHosts = ''; $script:CarryState = @(); $script:CarryKey = ''; $script:CarryToken = ''
+        foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $savedEnv[$n], 'Process') }
+        if ($port -ne '9123') { return "port '$port', expected 9123" }
+        if ($pub -ne 'mybox.example') { return "name '$pub', expected mybox.example" }
+        if ($allowed -ne 'a.example') { return "allowed names '$allowed', expected a.example (opsbench.teach is the old installer's own)" }
+        if ($logText.Contains('9123') -or $logText.Contains('mybox.example')) { return "a carried value was written to the log" }
+        $true
+    }
+    # A clean reinstall into the old folder removes only the settings before sign-in, and puts them
+    # back when the installer stops before the new app is here; the shortcut target and compose.yaml
+    # are never touched (OPSB-63).
+    Step 'old-settings-back-after-a-failure' {
+        $d = Join-Path $work 'same-folder'
+        New-Item -ItemType Directory -Force -Path $d | Out-Null
+        $envText = "DEVOPS_LABS_PORT=39123`r`nGHCR_TOKEN=tok-old`r`n"
+        [IO.File]::WriteAllText((Join-Path $d '.env'), $envText)
+        [IO.File]::WriteAllText((Join-Path $d '.env.example'), "# DEVOPS_LABS_PORT=`r`n")
+        [IO.File]::WriteAllText((Join-Path $d 'compose.yaml'), "image: ghcr.io/limanalhassan/devops-labs-api:0 # OLD`n")
+        [IO.File]::WriteAllText((Join-Path $d 'OpsBench.ps1'), "# OpsBench launcher, written by the OpsBench installer`n")
+        [IO.File]::WriteAllText((Join-Path $d $StateFileName), "PUBLIC_HOST=opsbench.teach`n")
+        $savedCarry = $script:CarryKey; $script:CarryKey = ''
+        $saved = Save-OldSettings $d
+        Remove-OldSettingsFiles $d
+        $afterRemove = @(Get-ChildItem -LiteralPath $d -Force | ForEach-Object { $_.Name })
+        # The new .env the install writes next, then the failure.
+        [IO.File]::WriteAllText((Join-Path $d '.env'), "DEVOPS_LABS_PORT=39999`r`n")
+        $script:CleanUpPending = $true; $script:StoppedForCopy = @()
+        Restore-OldApp
+        $envBack = [IO.File]::ReadAllText((Join-Path $d '.env'))
+        $stateBack = Test-Path (Join-Path $d $StateFileName)
+        $copyGone = -not (Test-Path (Join-Path $d '.opsbench-before-reinstall'))
+        $script:CleanUpPending = $false; $script:CarryKey = $savedCarry; $script:SavedOldSettings = ''
+        if (-not $saved) { return "the copy of the old settings could not be made" }
+        if ($afterRemove -contains '.env' -or $afterRemove -contains $StateFileName -or $afterRemove -contains '.env.example') { return "settings left before sign-in: $($afterRemove -join ' ')" }
+        if (-not ($afterRemove -contains 'compose.yaml') -or -not ($afterRemove -contains 'OpsBench.ps1')) { return "compose.yaml or the launcher was removed before sign-in: $($afterRemove -join ' ')" }
+        if ($envBack -ne $envText -or -not $stateBack) { return "the old .env or state file was not put back" }
+        if (-not $copyGone) { return "the copy of the old settings was left behind" }
+        $true
+    }
+    Step 'backups-folder-found' {
+        $d = Join-Path $work 'with-backups'
+        New-Item -ItemType Directory -Force -Path (Join-Path $d 'backups') | Out-Null
+        $empty = Test-HasBackups $d
+        [IO.File]::WriteAllText((Join-Path (Join-Path $d 'backups') 'opsbench-data-test.tgz'), 'x')
+        $full = Test-HasBackups $d
+        $none = Test-HasBackups (Join-Path $work 'no-such-folder')
+        if ($empty -or -not $full -or $none) { return "empty '$empty', with a copy '$full', missing folder '$none'" }
+        $true
+    }
     Step 'port-probe' {
         $free = Get-NextFreePort 39200
         if (-not $free) { return "no free port found from 39200" }
@@ -2847,6 +3147,8 @@ if ($env:OPSBENCH_SELFTEST -eq '1') {
         $script:RunFailed = $true
         Show-Failure $_
     } finally {
+        # Also after Ctrl+C, which runs this block but not the one above. A no-op after a good install.
+        try { Restore-OldApp } catch { }
         $ErrorActionPreference = $script:CallerErrorAction
     }
     if ($script:RunFailed) {

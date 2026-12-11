@@ -1,0 +1,47 @@
+{
+  "about": "OpsBench release notes in plain words, newest first. The app reads this file to say what a new version brings (docs/UPDATES_DESIGN.md). Built by scripts/release_notes.py from the User-note trailers of each release's commits; versions from before those trailers have no entry.",
+  "releases": [
+    {
+      "version": "0.18.0",
+      "date": "2026-12-11",
+      "notes": {
+        "new": [
+          "Update OpsBench from Settings: one click, and your old version comes back by itself if the new one fails.",
+          "Settings has Update now, Pause and Continue for each course's labs, and sections for your account, learning, appearance, your data, AWS and help.",
+          "Your progress is saved to your account while you are online, so it comes with you to a new computer.",
+          "Choose the text size of the terminal and the editor.",
+          "Reset one course at a time; resetting everything asks you to type it."
+        ],
+        "improved": [
+          "Questions such as \"another lab is running\" now show in OpsBench's own window and name the lesson.",
+          "Playgrounds list one Jenkins and one Kubernetes lab.",
+          "A failed reinstall puts your old OpsBench back as it was.",
+          "With your own AWS, End lab removes what the lab made there and nothing else.",
+          "New tasks in Argo CD Level 2 lesson 7 and the Jenkins Level 2 capstone; clearer hints in Monitoring Level 2."
+        ],
+        "fixed": [
+          "If your access ends or your account moves to another computer, OpsBench stops at once and asks you to log in again. Your progress is kept."
+        ]
+      }
+    },
+    {
+      "version": "0.17.0",
+      "date": "2026-12-10",
+      "notes": {
+        "new": [
+          "Kubernetes Level 3 (DaemonSets, Ingress, roles and permissions, service accounts).",
+          "Playgrounds show only your current course's labs."
+        ],
+        "improved": [
+          "On a Mac the installer opens OpsBench in Chrome or Edge.",
+          "Updating no longer removes Docker images that are not OpsBench's (Windows)."
+        ],
+        "fixed": [
+          "Bucket names on your own AWS are unique to you.",
+          "A Kubernetes task that failed on Intel and AMD computers now works.",
+          "Some early AWS lessons now run only in the built-in practice AWS."
+        ]
+      }
+    }
+  ]
+}

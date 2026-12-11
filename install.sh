@@ -5,12 +5,16 @@
 # Walkthrough:
 #   1. Detects the container runtime; if none is present, installs Rancher
 #      Desktop (preferred: free, open source) or a Docker Desktop fallback,
-#      and bootstraps Homebrew on macOS if that's also missing.
+#      and bootstraps Homebrew on macOS if that's also missing. On Linux, setting one up asks for the
+#      computer password once, up front, with the reason (get_admin_rights_linux).
 #   2. Checks prerequisites: Docker Compose v2, curl, port, disk, RAM.
 #   2b. Finds an older OpsBench (its app container through Docker labels, its folder, its data
 #      volume) and offers: 1 upgrade and keep everything (the default), 2 clean up and install fresh
 #      keeping the progress, 3 remove everything and start over. Before any clean-up it saves a copy
-#      of the progress in <install folder>/backups/.
+#      of the progress in <install folder>/backups/ (with the old app stopped). The old app is only
+#      removed once the new one is downloaded (step 7); if the installer stops before that, the old
+#      app is started again. The learner's own port and names in the old .env are kept. The
+#      uninstall keeps the backups folder unless the learner also chooses to delete it.
 #   3. Asks for the GitHub pull token (the learner reads "access code") and logs into ghcr.io
 #      (step 5 keeps it in .env, for the app).
 #   4. Downloads compose.yaml and .env.example into ~/opsbench/ (an older install in ~/devops-labs
@@ -387,6 +391,18 @@ start_install_log() {
 on_install_exit() {
     local code="$1"
     busy_end
+    # A clean reinstall stopped the old app for the safety copy and stopped before the new one was
+    # downloaded: put its settings back and start it again, so OpsBench is not left stopped and its
+    # launcher still works (OPSB-63).
+    [ "$CLEAN_UP_PENDING" = 1 ] && restore_old_settings
+    if [ -n "$STOPPED_FOR_COPY" ]; then
+        start_old_app
+        if [ "$OLD_APP_BACK" = yes ]; then
+            printf '\n    Your old OpsBench is running again, with your progress. You can keep using it and run the installer again later.\n' >&2
+        else
+            printf '\n    Your old OpsBench could not be started again. Open it with the OpsBench launcher, or run the installer again.\n' >&2
+        fi
+    fi
     [ "$code" = 0 ] && return 0
     log_line "stopped with exit code $code"
     [ -n "$INSTALL_LOG" ] || return 0
@@ -696,25 +712,65 @@ install_rancher_desktop_macos() {
     ok "Rancher Desktop installed."
 }
 
+# Run a command with administrator rights: directly when the installer already runs as root,
+# else through sudo (whose rights get_admin_rights_linux asked for up front).
+as_admin() {
+    if [ "$(id -u)" = 0 ]; then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
+
+# Adding Rancher Desktop's package source and installing it changes system folders, so Linux needs
+# the computer password for it. It is asked for ONCE, here, before anything is changed, with a plain
+# reason (OPSB-63). sudo asks for it itself (the installer never reads, holds or passes it on) and
+# then remembers it for its usual few minutes, which covers the whole install, so the steps after
+# do not ask again. A computer whose sudo rules say "ask every time" (timestamp_timeout=0) still
+# asks at each step: that is the computer's own rule, and the installer does not change it.
+get_admin_rights_linux() {
+    [ "$(id -u)" = 0 ] && return 0
+    if ! command -v sudo >/dev/null 2>&1; then
+        note "No sudo on this computer."
+        fail "Setting up Rancher Desktop needs administrator rights, which this computer does not give the installer. Install Rancher Desktop yourself from https://rancherdesktop.io/ (or ask whoever looks after this computer), then run the installer again."
+    fi
+    # Already allowed (rights given a moment ago, or no password needed): nothing to ask.
+    sudo -n true </dev/null >/dev/null 2>&1 && return 0
+    if ! can_prompt; then
+        fail "Setting up Rancher Desktop needs your computer password, and there is no window here to ask for it. Run the installer again in a terminal, or install Rancher Desktop yourself from https://rancherdesktop.io/ and then run the installer again."
+    fi
+    echo
+    echo "    Setting up Rancher Desktop needs your computer password, once, now. It is used only to"
+    echo "    add Rancher Desktop to this computer; OpsBench never sees or keeps it."
+    sudo -p "    Your password for this computer (it is not shown as you type): " -v </dev/null \
+        || fail "The password was not accepted, so Rancher Desktop was not set up and nothing was changed. Run the installer again to try once more, or install Rancher Desktop yourself from https://rancherdesktop.io/."
+}
+
 install_rancher_desktop_linux() {
     say "Installing Rancher Desktop for Linux"
+    if ! command -v apt-get >/dev/null 2>&1 && ! command -v dnf >/dev/null 2>&1 && ! command -v yum >/dev/null 2>&1; then
+        fail "Could not find apt-get, dnf or yum on this Linux. Install Rancher Desktop manually from https://rancherdesktop.io/, then re-run."
+    fi
+    get_admin_rights_linux
     # Use the openSUSE Build Service repo that Rancher Desktop publishes to.
     # See https://docs.rancherdesktop.io/getting-started/installation/.
+    # Every step's input is /dev/null, so under `curl | bash` none of them can read the rest of this
+    # script as an answer.
     if command -v apt-get >/dev/null 2>&1; then
-        sudo mkdir -p /etc/apt/keyrings /etc/apt/sources.list.d
+        as_admin mkdir -p /etc/apt/keyrings /etc/apt/sources.list.d </dev/null
         curl -fsSL https://download.opensuse.org/repositories/isv:/Rancher:/stable/deb/Release.key \
             | gpg --dearmor 2>/dev/null \
-            | sudo tee /etc/apt/keyrings/isv-rancher-stable-archive-keyring.gpg >/dev/null
+            | as_admin tee /etc/apt/keyrings/isv-rancher-stable-archive-keyring.gpg >/dev/null
         echo 'deb [signed-by=/etc/apt/keyrings/isv-rancher-stable-archive-keyring.gpg] https://download.opensuse.org/repositories/isv:/Rancher:/stable/deb/ ./' \
-            | sudo tee /etc/apt/sources.list.d/isv-rancher-stable.list >/dev/null
-        sudo apt-get update
-        sudo apt-get install -y rancher-desktop \
+            | as_admin tee /etc/apt/sources.list.d/isv-rancher-stable.list >/dev/null
+        as_admin apt-get update </dev/null
+        as_admin apt-get install -y rancher-desktop </dev/null \
             || fail "apt-get install rancher-desktop failed. Install from https://rancherdesktop.io/ and re-run."
         ok "Rancher Desktop installed via apt."
-    elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+    else
         local yum_cmd=dnf
         command -v dnf >/dev/null 2>&1 || yum_cmd=yum
-        sudo tee /etc/yum.repos.d/isv_Rancher_stable.repo >/dev/null <<EOF
+        as_admin tee /etc/yum.repos.d/isv_Rancher_stable.repo >/dev/null <<EOF
 [isv_Rancher_stable]
 name=Rancher Desktop (stable)
 baseurl=https://download.opensuse.org/repositories/isv:/Rancher:/stable/rpm/
@@ -722,11 +778,9 @@ enabled=1
 gpgcheck=1
 gpgkey=https://download.opensuse.org/repositories/isv:/Rancher:/stable/rpm/repodata/repomd.xml.key
 EOF
-        sudo "$yum_cmd" install -y rancher-desktop \
+        as_admin "$yum_cmd" install -y rancher-desktop </dev/null \
             || fail "$yum_cmd install rancher-desktop failed. Install from https://rancherdesktop.io/ and re-run."
         ok "Rancher Desktop installed via $yum_cmd."
-    else
-        fail "Could not find apt-get, dnf or yum on this Linux. Install Rancher Desktop manually from https://rancherdesktop.io/, then re-run."
     fi
     warn "Rancher Desktop was just installed. You'll need to open it from your applications menu, accept the first-launch wizard (dockerd engine, defaults are fine), and wait for the status to say 'Running' before re-running this installer."
     exit 0
@@ -1133,9 +1187,20 @@ HAS_VOLUME=0        # 1 when the data volume (progress and licence state) exists
 REINSTALL_MODE=new  # new | upgrade | clean | wipe
 BACKUP_FILE=""
 STOPPED_FOR_COPY="" # the old app containers stopped for the safety copy (started again if it fails)
+# 1 from the safety copy of a clean reinstall until the old app is removed (finish_old_clean_up).
+# The old app stays stopped, not removed, until the new one is downloaded; if the installer stops
+# before that, on_install_exit starts it again (OPSB-63).
+CLEAN_UP_PENDING=0
+OLD_APP_BACK=""     # after a stop: "yes" when the old app was started again, "no" when that failed
 CARRY_KEY=""
 CARRY_TOKEN=""
 CARRY_STATE=""
+# Settings the learner may have set by hand in the old .env, kept by a clean reinstall (OPSB-63).
+# Never printed or logged.
+CARRY_PORT=""
+CARRY_PUBLIC_HOST=""
+CARRY_ALLOWED_HOSTS=""
+OLD_LOGIN_AGENT=""  # the login item the old state file named (read before the old files are removed)
 
 # The files an OpsBench installer (this one or an older one) puts in its folder. A clean-up removes
 # these and nothing else.
@@ -1354,6 +1419,38 @@ read_carry_over() {
         v=$(state_get_file "$dir/$STATE_FILE_NAME" "$k")
         [ -n "$v" ] && CARRY_STATE="$CARRY_STATE $k=$v"
     done
+    OLD_LOGIN_AGENT=$(state_get_file "$dir/$STATE_FILE_NAME" LAUNCH_AGENT)
+    read_carry_settings "$dir"
+    return 0
+}
+
+# The port, the name and the extra allowed names in the old .env (OPSB-63). What the old installer
+# put there itself (its state file names it) is left out, so only the learner's own settings move;
+# setup_friendly_name adds the installer's names again where they are still needed.
+read_carry_settings() {
+    local dir="$1" v recorded kept="" n
+    v=$(env_get_file "$dir/.env" DEVOPS_LABS_PORT)
+    case "$v" in
+        ''|*[!0-9]*) CARRY_PORT="" ;;
+        *) CARRY_PORT="$v" ;;
+    esac
+    v=$(env_get_file "$dir/.env" DEVOPS_LABS_PUBLIC_HOST)
+    recorded=$(state_get_file "$dir/$STATE_FILE_NAME" PUBLIC_HOST)
+    CARRY_PUBLIC_HOST=""
+    if [ -n "$v" ] && [ "$v" != "$recorded" ] && [ "$v" != "$OLD_HOSTS_NAME" ] && [ "$v" != "$DEFAULT_PUBLIC_HOST" ]; then
+        CARRY_PUBLIC_HOST="$v"
+    fi
+    v=$(env_get_file "$dir/.env" DEVOPS_LABS_ALLOWED_HOSTS)
+    recorded=$(state_get_file "$dir/$STATE_FILE_NAME" ALLOWED_HOST)
+    # Split at the commas by hand: an unquoted $v would also expand a name such as * into the names
+    # of the files in the current folder.
+    v="$v,"
+    while [ -n "$v" ]; do
+        n="${v%%,*}"
+        v="${v#*,}"
+        [ -n "$n" ] && [ "$n" != "$recorded" ] && kept="${kept:+$kept,}$n"
+    done
+    CARRY_ALLOWED_HOSTS="$kept"
     return 0
 }
 
@@ -1372,6 +1469,19 @@ write_carry_over() {
     for kv in $CARRY_STATE; do
         state_add "${kv%%=*}" "${kv#*=}"
     done
+    # The learner's own port, name and allowed names from the old .env (the values are never logged).
+    if [ -n "$CARRY_PORT" ] && [ -z "$(env_get DEVOPS_LABS_PORT)" ] && [ -z "${DEVOPS_LABS_PORT:-}" ]; then
+        env_set DEVOPS_LABS_PORT "$CARRY_PORT"
+        note "Copied DEVOPS_LABS_PORT from the old install's .env."
+    fi
+    if [ -n "$CARRY_PUBLIC_HOST" ] && [ -z "$(env_get DEVOPS_LABS_PUBLIC_HOST)" ]; then
+        env_set DEVOPS_LABS_PUBLIC_HOST "$CARRY_PUBLIC_HOST"
+        note "Copied DEVOPS_LABS_PUBLIC_HOST from the old install's .env."
+    fi
+    if [ -n "$CARRY_ALLOWED_HOSTS" ] && [ -z "$(env_get DEVOPS_LABS_ALLOWED_HOSTS)" ]; then
+        env_set DEVOPS_LABS_ALLOWED_HOSTS "$CARRY_ALLOWED_HOSTS"
+        note "Copied DEVOPS_LABS_ALLOWED_HOSTS from the old install's .env."
+    fi
     # The port the old app was published on, when the new folder does not name one.
     if [ -n "$OLD_PORT" ] && [ -z "${DEVOPS_LABS_PORT:-}" ]; then
         export DEVOPS_LABS_PORT="$OLD_PORT"
@@ -1502,6 +1612,9 @@ remove_old_login_item() {
     local agent a
     agent=""
     [ -n "$OLD_DIR" ] && agent=$(state_get_file "$OLD_DIR/$STATE_FILE_NAME" LAUNCH_AGENT)
+    # Read by read_carry_over, for when the old state file is already gone (a clean reinstall into
+    # the old folder empties it before the download).
+    [ -n "$agent" ] || agent="$OLD_LOGIN_AGENT"
     for a in "$agent" "$LAUNCH_AGENTS_DIR/$LOGIN_AGENT_LABEL.plist"; do
         [ -n "$a" ] || continue
         case "$a" in
@@ -1595,15 +1708,92 @@ start_old_app() {
     # shellcheck disable=SC2086 # one id per word, on purpose
     if with_timeout 120 docker start $STOPPED_FOR_COPY >/dev/null 2>&1; then
         note "Started the old app again: $STOPPED_FOR_COPY"
+        OLD_APP_BACK=yes
     else
         note "docker start $STOPPED_FOR_COPY failed"
+        OLD_APP_BACK=no
     fi
     STOPPED_FOR_COPY=""
     return 0
 }
 
+# A clean reinstall into the old folder (OPSB-63): the old settings files are copied to a private
+# folder (mode 700) before the new .env is written, and put back if the installer stops before the
+# new app is here, so the old app and its launcher work as before. The copy is never printed.
+OLD_SETTINGS_FILES=".env compose.yaml $STATE_FILE_NAME"
+SAVED_OLD_SETTINGS=""
+save_old_settings() {
+    local dir="$1" keep f
+    keep="$dir/.opsbench-before-reinstall"
+    if [ -L "$keep" ]; then rm -f "$keep"; else rm -rf "$keep"; fi
+    (umask 077 && mkdir "$keep") || return 1
+    for f in $OLD_SETTINGS_FILES; do
+        if [ -f "$dir/$f" ] && [ ! -L "$dir/$f" ]; then
+            # A copy that could not be finished is not left behind (it may hold the old .env).
+            (umask 077 && cp "$dir/$f" "$keep/$f") || { rm -rf "$keep"; return 1; }
+        fi
+    done
+    SAVED_OLD_SETTINGS="$keep"
+    note "Kept a private copy of the old settings in $keep until the new version is in place."
+}
+
+# Only what must not be read by the new install: the settings (.env, .env.example) and the state
+# file. A .env holding a licence key that could not be carried over stays (as remove_old_folder_files).
+remove_old_settings_files() {
+    local dir="$1" f
+    for f in .env .env.example "$STATE_FILE_NAME"; do
+        if [ "$f" = .env ] && [ -z "$CARRY_KEY" ] && [ -f "$dir/$f" ] \
+            && grep -Eq 'DEVOPS_LABS_LICENSE_KEY[[:space:]]*=[[:space:]]*[^[:space:]]' "$dir/$f" 2>/dev/null; then
+            continue
+        fi
+        if [ -f "$dir/$f" ] && [ ! -L "$dir/$f" ] && is_opsbench_file "$dir/$f" "$f"; then
+            rm -f "$dir/$f"
+        fi
+    done
+    return 0
+}
+
+# The installer stopped before the new app was here: the old settings go back where they were.
+restore_old_settings() {
+    local dir f
+    [ -n "$SAVED_OLD_SETTINGS" ] && [ -d "$SAVED_OLD_SETTINGS" ] || return 0
+    dir=$(dirname "$SAVED_OLD_SETTINGS")
+    for f in $OLD_SETTINGS_FILES; do
+        if [ -f "$SAVED_OLD_SETTINGS/$f" ] && [ ! -L "$dir/$f" ]; then
+            cat "$SAVED_OLD_SETTINGS/$f" > "$dir/$f" 2>/dev/null || true
+        fi
+    done
+    chmod 600 "$dir/.env" 2>/dev/null || true
+    rm -rf "$SAVED_OLD_SETTINGS"
+    SAVED_OLD_SETTINGS=""
+    note "Put the old settings back."
+    return 0
+}
+
+# The new app is here: the copy is no longer needed.
+discard_old_settings() {
+    [ -n "$SAVED_OLD_SETTINGS" ] || return 0
+    rm -rf "$SAVED_OLD_SETTINGS"
+    SAVED_OLD_SETTINGS=""
+    return 0
+}
+
+# The destructive half of a clean reinstall, run by start_stack only once the new app has been
+# downloaded (OPSB-63): until then the old app is only stopped, and a failure starts it again.
+finish_old_clean_up() {
+    [ "$CLEAN_UP_PENDING" = 1 ] || return 0
+    clean_old_install "$INSTALL_DIR"
+    [ "$REINSTALL_MODE" = wipe ] && delete_data_volume
+    discard_old_settings
+    CLEAN_UP_PENDING=0
+    # The old app containers are gone now: nothing to start again.
+    STOPPED_FOR_COPY=""
+    return 0
+}
+
 # Stop and remove the old app container and its own lab containers, the old launcher, login item
-# and folder files. The data volume is not touched here.
+# and folder files. The data volume is not touched here. The old folder's files are removed here
+# only when it is not the new install folder (that one was emptied before the download).
 clean_old_install() {
     local target="$1" nets net
     say "Cleaning up the old install"
@@ -1613,6 +1803,8 @@ clean_old_install() {
         # shellcheck disable=SC2086 # one id per word, on purpose
         if with_timeout 180 docker rm -f $OLD_CONTAINERS >/dev/null 2>&1; then
             note "Removed the old app container(s): $OLD_CONTAINERS"
+            # Gone for good: nothing for on_install_exit to start again if the installer stops now.
+            STOPPED_FOR_COPY=""
             ok "Stopped the old OpsBench."
         else
             note "docker rm -f $OLD_CONTAINERS failed"
@@ -1631,7 +1823,9 @@ clean_old_install() {
     done
     remove_launcher_entries
     remove_old_login_item
-    [ -n "$OLD_DIR" ] && remove_old_folder_files "$OLD_DIR" "$target"
+    if [ -n "$OLD_DIR" ] && ! { [ -d "$target" ] && [ "$OLD_DIR" -ef "$target" ]; }; then
+        remove_old_folder_files "$OLD_DIR" "$target"
+    fi
     return 0
 }
 
@@ -1684,8 +1878,23 @@ apply_reinstall_mode() {
             backup_progress "$target" \
                 || { start_old_app; false; } \
                 || fail "The copy of your progress could not be made, so nothing was changed. Run the installer again and choose 1 (upgrade and keep everything), or email $SUPPORT."
-            clean_old_install "$target"
-            [ "$REINSTALL_MODE" = wipe ] && delete_data_volume
+            # The old app stays stopped but is not removed yet: signing in and downloading come
+            # first, and if one of them fails the old app is started again (on_install_exit).
+            # finish_old_clean_up removes it, and in choice 3 the progress, once the new app is here.
+            CLEAN_UP_PENDING=1
+            # Installing fresh into the old folder: only its settings go now (a fresh .env is written
+            # below), after a private copy is kept. compose.yaml, the launcher and the icons stay
+            # until the new install writes over them, so the old app, if it is started again, still
+            # has everything it uses (restore_old_settings puts the copy back).
+            # Never in the home folder itself or in a source checkout: nothing is removed from those
+            # (as remove_old_folder_files).
+            if [ -n "$OLD_DIR" ] && [ -d "$target" ] && [ "$OLD_DIR" -ef "$target" ] \
+                && ! [ "$OLD_DIR" -ef "$HOME" ] && ! [ "$OLD_DIR" -ef / ] && ! in_source_checkout "$OLD_DIR"; then
+                save_old_settings "$OLD_DIR" \
+                    || { start_old_app; false; } \
+                    || fail "OpsBench could not keep a copy of its old settings, so nothing was changed. Run the installer again and choose 1 (upgrade and keep everything), or email $SUPPORT."
+                remove_old_settings_files "$OLD_DIR"
+            fi
             use_install_dir "$target" reset
             write_carry_over
             note "Installing fresh in $INSTALL_DIR"
@@ -2015,8 +2224,12 @@ allowed_hosts_remove() {
         *",$name,"*) ;;
         *) return 0 ;;
     esac
-    local IFS=,
-    for n in $list; do
+    # Split at the commas by hand: an unquoted $list would also expand a name such as * into the
+    # names of the files in the current folder.
+    list="$list,"
+    while [ -n "$list" ]; do
+        n="${list%%,*}"
+        list="${list#*,}"
         [ -n "$n" ] && [ "$n" != "$name" ] && kept="${kept:+$kept,}$n"
     done
     if [ -n "$kept" ]; then
@@ -2198,7 +2411,8 @@ handle_license_kind() {
             note "$LICENSE_NOTE"
             ;;
         expired-grace)
-            warn "Your licence has expired. OpsBench keeps working for 3 more days; email $SUPPORT to renew."
+            # Older apps only: grace days were removed, so this app never reports it.
+            warn "Your licence has expired. Email $SUPPORT to renew."
             ;;
         expired-blocked)
             stop_and_fail "Your licence has expired. Email $SUPPORT to renew it, then paste the new key into OpsBench (or put it in $INSTALL_DIR/.env) and run the installer again."
@@ -2277,6 +2491,9 @@ start_stack() {
         fail "OpsBench could not be fetched. Check the internet connection and run the installer again (what was already fetched is kept). If it says the access code was refused, paste the newest one from your email. The install log has the details."
     fi
     [ "$preload" = 1 ] || refresh_present_labs
+    # A clean reinstall removes the old app (stopped since the safety copy) only now that the new one
+    # is here (OPSB-63).
+    finish_old_clean_up
 
     # --force-recreate: if a previous install left an api container around with
     # a stale port mapping OR an older image id, docker compose up alone would
@@ -2346,9 +2563,10 @@ start_stack() {
             fi
             local ask_rc=0
             ask_license_key || ask_rc=$?
-            if [ "$ask_rc" = 2 ]; then
-                stop_and_fail "Your licence key is needed, and there is no terminal to ask for it. Put it in $INSTALL_DIR/.env as DEVOPS_LABS_LICENSE_KEY=... and run the installer again."
-            fi
+            # With no terminal to ask in, OpsBench keeps running: it asks for the key itself when it
+            # opens, and a key pasted there is kept with the progress (OPSB-63). handle_license_kind
+            # below says so.
+            [ "$ask_rc" = 2 ] && note "No terminal to ask for the licence key in: OpsBench asks for it when it opens."
             if [ "$ask_rc" = 0 ]; then
                 busy_start "Starting OpsBench with your licence key..."
                 (cd "$INSTALL_DIR" && to_log docker compose up -d --force-recreate api) \
@@ -3134,21 +3352,27 @@ remove_launcher_entries() {
 # The line an older version added (new installs add none). Only this step may ask for the password.
 remove_hosts_line() {
     [ -n "$(hosts_marked_lines)" ] || return 0
-    local manual="To remove it yourself, delete the line ending in '$HOSTS_MARKER' from $HOSTS_FILE."
+    # The screen says it in plain words; the details (the file and the line) go to the install log.
+    local manual="To remove it by hand, delete the line ending in '$HOSTS_MARKER' from $HOSTS_FILE."
+    local removed="Removed the name $OLD_HOSTS_NAME that an older OpsBench added to this computer."
+    local left="The name $OLD_HOSTS_NAME that an older OpsBench added to this computer was left in place. It does no harm."
     if [ -w "$HOSTS_FILE" ]; then
-        hosts_edit remove 0 && { ok "Removed the OpsBench line from $HOSTS_FILE"; return 0; }
+        hosts_edit remove 0 && { note "Removed the OpsBench line from $HOSTS_FILE"; ok "$removed"; return 0; }
     elif [ "$HOSTS_FILE" != "$SYSTEM_HOSTS_FILE" ]; then
-        warn "The OpsBench line in $HOSTS_FILE was left: that file cannot be written, and administrator rights are used for $SYSTEM_HOSTS_FILE only. $manual"
+        note "$HOSTS_FILE cannot be written, and administrator rights are used for $SYSTEM_HOSTS_FILE only. $manual"
+        warn "$left"
         return 0
     elif ! command -v sudo >/dev/null 2>&1; then
-        warn "The OpsBench line in $HOSTS_FILE was left: this computer has no sudo. $manual"
+        note "No sudo on this computer, so $HOSTS_FILE cannot be changed. $manual"
+        warn "$left Removing it needs administrator rights, which this computer does not give the installer."
         return 0
     elif [ "${DEVOPS_LABS_AUTO_INSTALL:-0}" = "1" ]; then
-        hosts_edit remove 1 1 && { ok "Removed the OpsBench line from $HOSTS_FILE"; return 0; }
+        hosts_edit remove 1 1 && { note "Removed the OpsBench line from $HOSTS_FILE"; ok "$removed"; return 0; }
     elif can_prompt && ask_enter_or_skip "An older OpsBench added the name $OLD_HOSTS_NAME to this computer. Removing it needs your password once. Press Enter to continue or S to skip."; then
-        hosts_edit remove 1 && { ok "Removed the OpsBench line from $HOSTS_FILE"; return 0; }
+        hosts_edit remove 1 && { note "Removed the OpsBench line from $HOSTS_FILE"; ok "$removed"; return 0; }
     fi
-    warn "The OpsBench line in $HOSTS_FILE was left in place. $manual"
+    note "The OpsBench line in $HOSTS_FILE was left in place. $manual"
+    warn "$left"
 }
 
 undo_start_at_login() {
@@ -3174,19 +3398,34 @@ undo_start_at_login() {
     fi
 }
 
+# Does $1/backups (a real folder, not a link) hold any saved copy of the progress?
+has_backups() {
+    [ -d "$1/backups" ] && [ ! -L "$1/backups" ] && [ -n "$(ls -A "$1/backups" 2>/dev/null)" ]
+}
+
 uninstall_main() {
     say "Removing OpsBench from this computer"
     if ! confirm "Remove OpsBench (the app, its shortcuts and the login item it turned on)? Your progress is kept unless you also choose to delete it. [y/N]:" N; then
         echo "    Nothing was changed."
         return 0
     fi
-    local wipe=0
+    local wipe=0 keep_backups=0
     if [ -f "$INSTALL_DIR/compose.yaml" ] && command -v docker >/dev/null 2>&1 \
         && with_timeout 20 docker info >/dev/null 2>&1; then
         if [ "${DEVOPS_LABS_UNINSTALL_DELETE_DATA:-0}" = 1 ] \
             || { can_prompt && [ "${DEVOPS_LABS_AUTO_INSTALL:-0}" != 1 ] \
                 && confirm "Also delete your progress and lab files? This cannot be undone. [y/N]:" N; }; then
             wipe=1
+            # The saved copies of the progress a clean reinstall made are kept unless the learner
+            # also says to delete them (OPSB-63).
+            if has_backups "$INSTALL_DIR"; then
+                keep_backups=1
+                if [ "${DEVOPS_LABS_UNINSTALL_DELETE_BACKUPS:-0}" = 1 ] \
+                    || { can_prompt && [ "${DEVOPS_LABS_AUTO_INSTALL:-0}" != 1 ] \
+                        && confirm "Also delete the saved copies of your progress in $INSTALL_DIR/backups? [y/N]:" N; }; then
+                    keep_backups=0
+                fi
+            fi
             (cd "$INSTALL_DIR" && docker compose down -v) >/dev/null 2>&1 || true
             ok "Stopped OpsBench and deleted its data."
         else
@@ -3217,6 +3456,11 @@ uninstall_main() {
     elif [ "$wipe" = 1 ] && in_source_checkout "$INSTALL_DIR"; then
         # A folder inside a source checkout is someone's project: never delete it.
         warn "$INSTALL_DIR is part of a source checkout, so it was not deleted. Remove OpsBench's files there by hand (compose.yaml, .env, .env.example)."
+    elif [ "$wipe" = 1 ] && [ "$keep_backups" = 1 ]; then
+        # The saved copies of the progress (made by a clean reinstall) stay unless the learner says
+        # to delete them too (OPSB-63). rm -rf removes a link itself, never what it points to.
+        find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name backups -exec rm -rf {} + 2>/dev/null || true
+        ok "Removed OpsBench's files from $INSTALL_DIR. The saved copies of your progress are kept in $INSTALL_DIR/backups."
     elif [ "$wipe" = 1 ]; then
         rm -rf "$INSTALL_DIR"
         ok "Removed $INSTALL_DIR"
