@@ -16,9 +16,10 @@
 #   4. Downloads compose.yaml and .env.example into ~/opsbench/ (an older install in ~/devops-labs
 #      that is upgraded stays there).
 #   5. Asks for your license key, writes .env, picks the port (80 if it can be used).
-#   6. Adds a friendly name (OPSBENCH_NAME below) to this computer: sudo asks for the computer
-#      password once when it needs it (the installer never sees the password); when that cannot be
-#      done it carries on with opsbench.localhost.
+#   6. Chooses the address: http://opsbench.localhost (with :<port> unless the port is 80). Names
+#      ending in .localhost reach this computer by themselves, so nothing is added to the hosts file
+#      and no computer password is asked. An older install that has the hosts-file name
+#      (OLD_HOSTS_NAME below) keeps answering at it; its launcher moves to opsbench.localhost.
 #   7. Pulls the app's image and starts it. The app prepares the lab images itself, in the background
 #      (since v0.13.0); lab images already on this computer (an upgrade) are refreshed here, so the
 #      new app never runs old labs. The app signs in with the access code, which is kept in .env and
@@ -31,7 +32,8 @@
 #
 # Re-run any time to tweak anything. Values already set in .env survive, the port included.
 #
-# Remove OpsBench (the launcher, the hosts-file name, the login item this installer turned on):
+# Remove OpsBench (the launcher, the login item this installer turned on, and the hosts-file name an
+# older version added; removing that one may ask for the computer password):
 #   bash install.sh --uninstall
 #   curl -fsSL .../install.sh | bash -s -- --uninstall
 #
@@ -40,8 +42,6 @@
 #     skip = fail if no runtime (don't install one).
 #   DEVOPS_LABS_AUTO_INSTALL=1  accept all "install this?" prompts as yes. With an older install
 #     found, it takes choice 1 (upgrade and keep everything); nothing is ever deleted unattended.
-#   DEVOPS_LABS_FRIENDLY_NAME=skip  do not add the hosts-file name (unattended installs and tests):
-#     OpsBench opens at opsbench.localhost, and nothing about it is shown.
 #   DEVOPS_LABS_PRELOAD_LABS=1  also pull every lab image during the install (support, or a slow line
 #     you want done in one go). Without it the app is pulled, plus the lab images that are already
 #     here (an upgrade); the app fetches the rest itself.
@@ -52,10 +52,11 @@
 # Paths you can point somewhere else (used by the tests, which never touch the real ones):
 #   DEVOPS_LABS_HOME                 install folder (default ~/opsbench; an existing ~/devops-labs
 #                                    install is found and kept there when it is upgraded)
-#   DEVOPS_LABS_HOSTS_FILE           hosts file (default /etc/hosts). A file named here is only edited
-#                                    when you can already write to it: sudo is used for /etc/hosts
-#                                    and nothing else, so this can never point the administrator
-#                                    step at another system file.
+#   DEVOPS_LABS_HOSTS_FILE           hosts file (default /etc/hosts), read to find an older install's
+#                                    name and edited only by --uninstall. A file named here is only
+#                                    edited when you can already write to it: sudo is used for
+#                                    /etc/hosts and nothing else, so this can never point the
+#                                    administrator step at another system file.
 #   DEVOPS_LABS_APPS_DIR             where the launcher goes (default ~/Applications on macOS,
 #                                    ~/.local/share/applications on Linux)
 #   DEVOPS_LABS_LAUNCH_AGENTS_DIR    macOS login items (default ~/Library/LaunchAgents)
@@ -63,14 +64,13 @@
 #   DEVOPS_LABS_RAW                  where compose.yaml and the icons are downloaded from
 set -euo pipefail
 
-# The name OpsBench offers to add to this computer's hosts file, so one address works in every
-# browser, offline. Change it HERE only: the hosts line, .env, the launcher, the uninstaller and the
-# messages all follow this variable. .teach is not a real internet ending today (checked: NXDOMAIN),
-# so the name works only through the hosts-file line; when that step is skipped the address stays
-# opsbench.localhost. Never use .local (slow on macOS) or a real ending such as .app or .dev (browsers
-# force HTTPS there). Because .teach is not a known ending, a browser may treat a typed
-# "opsbench.teach" as a search, so every address is printed and opened with http:// in front.
-OPSBENCH_NAME="opsbench.teach"
+# The name older versions of this installer added to the hosts file, in the line
+# "127.0.0.1 opsbench.teach # OpsBench".
+# New installs no longer add it: plain http://opsbench.teach shows "Not Secure" in browsers, and it
+# needed the computer password. It returns with a certificate in the packaged installer (issue #50).
+# It is kept here so an upgrade keeps answering at it where the line exists (never removed on
+# upgrade), and so --uninstall removes the line.
+OLD_HOSTS_NAME="opsbench.teach"
 # Every hosts line this installer writes ends with this marker; it is how the line is found again.
 HOSTS_MARKER="# OpsBench"
 
@@ -115,9 +115,13 @@ MIN_RAM_GB=8
 # Port order for a NEW install: 80 (the address needs no port) if it really works, else 8224, else
 # the next free port after it. An existing install keeps the port already in its .env.
 FALLBACK_PORT=8224
-# The fallback address when the hosts-file name is not set up: http://opsbench.localhost:<port>.
+# The address OpsBench opens at: http://opsbench.localhost, with :<port> unless the port is 80.
 # Names ending in .localhost reach this computer by themselves (no network, no hosts file) in Chrome,
-# Edge and Firefox, and http://localhost:<port> keeps working everywhere.
+# Edge and Firefox. Safari and the other browsers built on Apple's WebKit refuse them, so on a Mac
+# OpsBench always opens in Google Chrome when it is installed, else Microsoft Edge (mac_browser_app
+# below). Only a Mac with neither, whose default browser is a WebKit one, opens
+# http://localhost:<port> instead (browser_url below). The installer's own checks always use
+# localhost, never this name.
 DEFAULT_PUBLIC_HOST=opsbench.localhost
 # The file in the install folder that records what this installer turned on, so the uninstaller
 # undoes exactly that and nothing else.
@@ -131,6 +135,11 @@ LOGIN_REPORT=""
 FINAL_URL=""
 LAUNCHER_HOW=""
 LICENSE_NOTE=""
+# What to do in the browser when OpsBench uses accounts (logging in, moving the account): one line
+# for the final message, set from the kind /api/license answers.
+ACCOUNT_NOTE=""
+# 1 when the install has no licence key yet: start_stack asks for one only if the app wants it.
+NEED_KEY=0
 # Rancher Desktop's first boot provisions a VM and starts dockerd. That's slow:
 # plan for 6 minutes before giving up. Docker Desktop first boot is ~60-90s.
 RANCHER_BOOT_SECONDS=360
@@ -145,6 +154,8 @@ DOCKER_BOOT_SECONDS=90
 # above, so it's safe to clear.
 unset DEVOPS_LABS_LICENSE_KEY DEVOPS_LABS_PORT DEVOPS_LABS_HOME DEVOPS_LABS_VERSION \
     DEVOPS_LABS_PUBLIC_HOST DEVOPS_LABS_ALLOWED_HOSTS
+# The computer id is read from the computer itself (export_machine_id), never taken from the shell.
+unset OPSBENCH_MACHINE_ID
 # A project name or compose file left in the shell would win over compose.yaml's own
 # `name: devops-labs`, and the app would start with a new, empty data volume next to the one that
 # holds the progress.
@@ -213,6 +224,59 @@ fail() { busy_end; log_line "!!  $*"; printf '\033[1;31m!!  %s\033[0m\n' "$*" >&
 # For the log only: the details a learner does not need on screen (versions, paths, ports, tool
 # names), kept for support.
 note() { log_line "    $*"; }
+
+# ---- the computer id ---------------------------------------------------------------------------
+# The id an OpsBench account is tied to (docs/ACCOUNTS_DESIGN.md 3.4). The same recipe in install.sh,
+# install.ps1 and the OpsBench app: the computer's own id, trimmed of spaces and line ends, then
+# SHA-256 of the UTF-8 text "opsbench:" + id, as 64 lower case hex. The raw id never leaves the
+# computer. Read on every start, never saved (not in .env, not in the data folder).
+#   macOS: IOPlatformUUID from `ioreg -rd1 -c IOPlatformExpertDevice`, exactly as printed.
+#   Linux: /etc/machine-id, else /var/lib/dbus/machine-id.
+# Prints the id, or nothing (and returns 1) when it cannot be read. This function is copied into the
+# launcher as it is (write_launcher_script), so it uses nothing else from this file.
+opsbench_machine_id() {
+    local raw="" id="" f
+    case "$(uname -s)" in
+        Darwin)
+            raw=$(ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | awk -F'"' '$2 == "IOPlatformUUID" { print $4; exit }')
+            ;;
+        Linux)
+            for f in /etc/machine-id /var/lib/dbus/machine-id; do
+                if [ -r "$f" ]; then
+                    raw=$(cat "$f" 2>/dev/null)
+                    raw="${raw#"${raw%%[![:space:]]*}"}"
+                    [ -n "$raw" ] && break
+                fi
+            done
+            ;;
+    esac
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    [ -n "$raw" ] || return 1
+    if command -v shasum >/dev/null 2>&1; then
+        id=$(printf 'opsbench:%s' "$raw" | shasum -a 256 2>/dev/null | cut -d' ' -f1)
+    elif command -v sha256sum >/dev/null 2>&1; then
+        id=$(printf 'opsbench:%s' "$raw" | sha256sum 2>/dev/null | cut -d' ' -f1)
+    fi
+    case "$id" in
+        *[!0-9a-f]*|'') return 1 ;;
+    esac
+    [ "${#id}" -eq 64 ] || return 1
+    printf '%s\n' "$id"
+}
+
+# Put the computer id in the environment, where every `docker compose` this installer runs reads it
+# (compose.yaml hands OPSBENCH_MACHINE_ID to the app). Never written to .env.
+export_machine_id() {
+    local id
+    if id=$(opsbench_machine_id); then
+        export OPSBENCH_MACHINE_ID="$id"
+        note "Computer id read (it is passed to OpsBench on every start, never saved)."
+    else
+        unset OPSBENCH_MACHINE_ID
+        warn "This computer's id could not be read, so OpsBench starts without it (logging in to an OpsBench account will not work until it can be read)."
+    fi
+}
 
 # The licence key and the access code, as far as the installer knows them: the values in .env, the
 # ones carried over from an older install, and the access code typed at the question (PASTED_TOKEN).
@@ -1012,6 +1076,16 @@ state_add() {
     mkdir -p "$INSTALL_DIR"
     printf '%s=%s\n' "$1" "$2" >> "$(state_file)"
 }
+# Forget KEY: only for a setting that is no longer on (the old name once its hosts line is gone).
+state_remove() {
+    local file tmp
+    file=$(state_file)
+    [ -f "$file" ] || return 0
+    tmp=$(mktemp "${TMPDIR:-/tmp}/opsbench-state.XXXXXX")
+    KEY="$1" awk 'index($0, ENVIRON["KEY"] "=") != 1' "$file" > "$tmp"
+    cat "$tmp" > "$file"
+    rm -f "$tmp"
+}
 
 # Run a command for at most $1 seconds. Returns its status, or 124 when it was stopped.
 with_timeout() {
@@ -1080,6 +1154,32 @@ docker_quiet() {
     local secs="$1"
     shift
     with_timeout "$secs" docker "$@" 2>/dev/null || true
+}
+
+# After the downloads: remove the old copy of each OpsBench image that a download replaced (OPSB-21).
+# $1 is opsbench_images from before the downloads. A copy is removed only when the same repository
+# and tag now point at a different id, the old id has no name left (nobody kept it as a backup), and
+# no container uses it (docker refuses then; force is never used). Never a `docker image prune`: that
+# would also clear the learner's own unused images. Offline, quiet on screen, counted in the log.
+remove_replaced_copies() {
+    local before="$1" after repo tag id now names removed=0 kept=0
+    after=$(opsbench_images)
+    while IFS='|' read -r repo tag id; do
+        # A row with no tag is already an old copy: only a tag a download moved counts.
+        [ -n "$id" ] && [ "$tag" != "<none>" ] || continue
+        now=$(printf '%s\n' "$after" | awk -F'|' -v r="$repo" -v t="$tag" '$1 == r && $2 == t { print $3; exit }')
+        [ -n "$now" ] && [ "$now" != "$id" ] || continue
+        names=$(docker_quiet 30 image inspect --format '{{len .RepoTags}}' "$id")
+        [ "$names" = 0 ] || continue
+        if with_timeout 60 docker image rm "$id" </dev/null >/dev/null 2>&1; then
+            removed=$((removed + 1))
+        else
+            kept=$((kept + 1))
+        fi
+    done <<EOF
+$before
+EOF
+    note "Old lab copies: $removed removed, $kept kept (in use, or docker did not remove them)"
 }
 
 # OpsBench's images on this computer, one "repository|tag|id" per line. Only repositories named
@@ -1653,26 +1753,43 @@ choose_port() {
     env_set DEVOPS_LABS_PORT "$port"
 }
 
+# Save a licence key in .env, as the installer always has.
+save_license_key() {
+    env_set DEVOPS_LABS_LICENSE_KEY "$1"
+    note "License key saved in .env."
+    if [ -n "$1" ]; then
+        ok "Licence key saved"
+    fi
+}
+
+# An app from before OpsBench accounts answered `no-key`: ask for the key, as the installer did before
+# it started OpsBench. Returns 0 when a key was typed (OpsBench must restart to use it), 1 when the
+# answer was empty (the app asks for the key itself when it opens). With no terminal to ask in,
+# returns 2.
+ask_license_key() {
+    local key=""
+    can_prompt || return 2
+    busy_end
+    prompt visible key "    Paste the licence key you were emailed (it starts with eyJ): "
+    save_license_key "$key"
+    chmod 600 "$INSTALL_DIR/.env" 2>/dev/null || true
+    [ -n "$key" ]
+}
+
 write_env() {
     local env_file="$INSTALL_DIR/.env"
     note "Writing $env_file"
     mkdir -p "$INSTALL_DIR"
     if [ -f "$env_file" ] && grep -q "^DEVOPS_LABS_LICENSE_KEY=.." "$env_file"; then
         note "An existing .env already has a license key; keeping it. Delete it to redo."
+    elif [ -n "${DEVOPS_LABS_LICENSE_KEY:-}" ]; then
+        save_license_key "$DEVOPS_LABS_LICENSE_KEY"
     else
-        local key
-        if [ -n "${DEVOPS_LABS_LICENSE_KEY:-}" ]; then
-            key="$DEVOPS_LABS_LICENSE_KEY"
-        elif can_prompt; then
-            prompt visible key "    Paste the licence key you were emailed (it starts with eyJ): "
-        else
-            fail "Your licence key is needed, and there is no terminal to ask for it. Put it in $INSTALL_DIR/.env as DEVOPS_LABS_LICENSE_KEY=... and run the installer again."
-        fi
-        env_set DEVOPS_LABS_LICENSE_KEY "$key"
-        note "License key saved in .env."
-        if [ -n "$key" ]; then
-            ok "Licence key saved"
-        fi
+        # No key yet. An app with OpsBench accounts needs none (the learner logs in in the browser),
+        # an older app asks for one: start_stack starts it first, reads /api/license, and asks for
+        # the key only when the app says `no-key` (ask_license_key).
+        NEED_KEY=1
+        note "No licence key yet: OpsBench starts first, then the installer asks for a key only if this version of OpsBench needs one."
     fi
     # The access code that was just accepted is kept in .env too (issue #92): compose.yaml hands it
     # to the app, which signs in with it to prepare the labs itself, whatever the engine keeps its
@@ -1685,14 +1802,16 @@ write_env() {
     choose_port
 }
 
-# ---- the friendly name (hosts file) ------------------------------------------------------------
+# ---- the address, and the hosts-file name of older installs ------------------------------------
 
-hosts_line() { printf '127.0.0.1 %s %s' "$OPSBENCH_NAME" "$HOSTS_MARKER"; }
+hosts_line() { printf '127.0.0.1 %s %s' "$OLD_HOSTS_NAME" "$HOSTS_MARKER"; }
 
-# The script that edits the hosts file. It runs through ONE sudo call (or directly when the file is
-# writable, as in the tests). It adds or removes only lines that end with the marker, keeps every
-# other line byte for byte (a CR at the end included, so CRLF files stay CRLF), and writes the file
-# in place, so its owner, permissions and security labels stay as they were.
+# The script that edits the hosts file. The install never runs it; --uninstall runs it to remove the
+# line an older version added (and the packaged installer, issue #50, may use it to add a name). It
+# runs through ONE sudo call (or directly when the file is writable, as in the tests). It adds or
+# removes only lines that end with the marker, keeps every other line byte for byte (a CR at the end
+# included, so CRLF files stay CRLF), and writes the file in place, so its owner, permissions and
+# security labels stay as they were.
 #   $1 = add|remove   $2 = hosts file   $3 = the line to add   $4 = the marker
 HOSTS_EDIT_SCRIPT=$(cat <<'EOS'
 set -eu
@@ -1759,16 +1878,15 @@ hosts_edit_with_rights() {
     /bin/sh -c "$HOSTS_EDIT_SCRIPT" opsbench-hosts "$1" "$HOSTS_FILE" "$(hosts_line)" "$HOSTS_MARKER"
 }
 
-# Gets the rights (sudo) and runs the same edit as root. $1 = add|remove, $2 = 1 to go through sudo
-# (0 = hosts_edit_with_rights), $3 = 1 for sudo without asking (fails if it would ask), $4 = the
-# words sudo asks for the password with.
+# Gets the rights (sudo) and runs the same edit as root (used by --uninstall only). $1 = add|remove,
+# $2 = 1 to go through sudo (0 = hosts_edit_with_rights), $3 = 1 for sudo without asking (fails if
+# it would ask), $4 = the words sudo asks for the password with.
 #
 # sudo asks for the password ITSELF, on the terminal: the installer never reads, holds or passes on
 # the computer password (no variable, no pipe, nothing a trace or a process list could show). That
 # also keeps what sudo already does well: Touch ID where it is set up, its own three tries and its
 # delay after a wrong one, its time limit, and the rules of the system's sudoers policy. sudo's
 # stdin is /dev/null, so under `curl | bash` it can never read the rest of the script as an answer.
-SUDO_ASK_INSTALL="    Enter your computer password to finish setting up OpsBench (it is not shown as you type): "
 SUDO_ASK_REMOVE="    Your password for this computer (it is not shown as you type): "
 hosts_edit() {
     local mode="$1" use_sudo="$2" nonint="${3:-0}" ask="${4:-$SUDO_ASK_REMOVE}"
@@ -1796,25 +1914,16 @@ hosts_marked_lines() {
 }
 hosts_has_line() { [ "$(hosts_marked_lines)" = "$(hosts_line)" ]; }
 
-# Does this computer find the name (from the hosts file)? Tries for a few seconds: macOS may take a
-# moment to notice the change.
-name_resolves() {
-    local i
-    for i in 1 2 3 4 5; do
-        case "$(detect_os)" in
-            macos)
-                dscacheutil -q host -a name "$OPSBENCH_NAME" 2>/dev/null | grep -q '^ip_address: 127\.0\.0\.1$' && return 0
-                ;;
-            linux)
-                getent ahostsv4 "$OPSBENCH_NAME" 2>/dev/null | grep -q '^127\.0\.0\.1[[:space:]]' && return 0
-                ;;
-            *)
-                return 1
-                ;;
-        esac
-        [ "$i" -lt 5 ] && sleep 1
-    done
-    return 1
+# Does a line in the hosts file send OLD_HOSTS_NAME to this computer? Any line that is not commented
+# out, whose address is 127.0.0.1 and whose names include the name, so a line whose spacing or
+# comment was edited by hand counts too. Without such a line the name would be looked up on the
+# internet, so the app must not answer to it.
+hosts_maps_old_name() {
+    [ -f "$HOSTS_FILE" ] || return 1
+    awk -v n="$OLD_HOSTS_NAME" '{ l = $0; sub(/\r$/, "", l); sub(/#.*/, "", l)
+        k = split(l, f, /[ \t]+/); a = ""; found = 0
+        for (i = 1; i <= k; i++) { if (f[i] == "") continue; if (a == "") { a = f[i]; continue }; if (tolower(f[i]) == n) found = 1 }
+        if (a == "127.0.0.1" && found) { hit = 1; exit } } END { exit hit ? 0 : 1 }' "$HOSTS_FILE"
 }
 
 # Enter (or "yes") = go ahead; S = skip. No answer within 10 minutes, or no terminal = skip.
@@ -1834,95 +1943,69 @@ ask_enter_or_skip() {
     return 0
 }
 
-use_friendly_name() {
-    [ "$(env_get DEVOPS_LABS_PUBLIC_HOST)" = "$OPSBENCH_NAME" ] || env_set DEVOPS_LABS_PUBLIC_HOST "$OPSBENCH_NAME"
-    state_add PUBLIC_HOST "$OPSBENCH_NAME"
-    NAME_REASON="$1"
-    note "OpsBench opens at the name $OPSBENCH_NAME ($1)."
+# Adds $1 to DEVOPS_LABS_ALLOWED_HOSTS in .env (a comma-separated list), keeping the names already
+# there. The app answers to every name in it.
+allowed_hosts_add() {
+    local name="$1" list
+    list=$(env_get DEVOPS_LABS_ALLOWED_HOSTS)
+    case ",$list," in
+        *",$name,"*) return 0 ;;
+    esac
+    env_set DEVOPS_LABS_ALLOWED_HOSTS "${list:+$list,}$name"
 }
 
-# Section 15 A of the design: the hosts-file name is the normal path, not a choice. Nothing is asked
-# unless the system needs it: when the file can be written (root, a packaged installer) or sudo
-# already has a valid ticket, the line is added at once; otherwise sudo asks for the computer
-# password, in one line (sudo allows three tries). When it cannot be done (the password not accepted,
-# no rights, no terminal, an unattended run, DEVOPS_LABS_FRIENDLY_NAME=skip) the install goes on with
-# opsbench.localhost and the reason is in the log. The screen shows one plain line, and only when
-# the learner was asked for the password; the closing summary names the address either way.
+# Takes $1 out of DEVOPS_LABS_ALLOWED_HOSTS in .env; the other names stay.
+allowed_hosts_remove() {
+    local name="$1" list kept="" n
+    list=$(env_get DEVOPS_LABS_ALLOWED_HOSTS)
+    case ",$list," in
+        *",$name,"*) ;;
+        *) return 0 ;;
+    esac
+    local IFS=,
+    for n in $list; do
+        [ -n "$n" ] && [ "$n" != "$name" ] && kept="${kept:+$kept,}$n"
+    done
+    if [ -n "$kept" ]; then
+        env_set DEVOPS_LABS_ALLOWED_HOSTS "$kept"
+    else
+        env_unset DEVOPS_LABS_ALLOWED_HOSTS
+    fi
+}
+
+# The address is http://opsbench.localhost (issue #96): nothing is added to the hosts file and
+# nothing is asked. Two cases are kept as they were:
+#   - a name the learner set in .env themselves (DEVOPS_LABS_PUBLIC_HOST) wins;
+#   - an older install whose hosts file still sends OLD_HOSTS_NAME to 127.0.0.1 keeps answering at
+#     it: the name moves from DEVOPS_LABS_PUBLIC_HOST to DEVOPS_LABS_ALLOWED_HOSTS, so the app still
+#     accepts it while the launcher and the printed address move to opsbench.localhost. The hosts
+#     line is never removed on upgrade. Only while that line is there: once it is gone, a later run
+#     takes the name back out (names the learner added stay).
 setup_friendly_name() {
     note "Choosing the address OpsBench opens at"
-    local current os why="" need_sudo=0 refused=0 rc
-    os=$(detect_os)
+    local current
     current=$(env_get DEVOPS_LABS_PUBLIC_HOST)
-    # A name the learner set up themselves wins; OpsBench does not add its own on top of it.
-    if [ -n "$current" ] && [ "$current" != "$OPSBENCH_NAME" ] && [ "$current" != "$DEFAULT_PUBLIC_HOST" ] \
+    if [ -n "$current" ] && [ "$current" != "$OLD_HOSTS_NAME" ] && [ "$current" != "$DEFAULT_PUBLIC_HOST" ] \
         && [ "$current" != "$(state_get PUBLIC_HOST)" ]; then
         NAME_REASON="you set the name $current in .env"
         note "Keeping your own name $current from .env."
         return 0
     fi
-    if hosts_has_line && name_resolves; then
-        use_friendly_name "the name $OPSBENCH_NAME is already set up on this computer"
-        return 0
+    if hosts_maps_old_name; then
+        allowed_hosts_add "$OLD_HOSTS_NAME"
+        state_add ALLOWED_HOST "$OLD_HOSTS_NAME"
+        note "The name $OLD_HOSTS_NAME an older version set up keeps working; the hosts file is left as it is."
+    elif [ -n "$(state_get ALLOWED_HOST)" ]; then
+        # The line is gone (removed by hand): the name now means a computer on the internet.
+        allowed_hosts_remove "$(state_get ALLOWED_HOST)"
+        state_remove ALLOWED_HOST
+        note "The hosts-file line for $OLD_HOSTS_NAME is gone, so OpsBench no longer answers at that name."
     fi
-    if [ "${DEVOPS_LABS_FRIENDLY_NAME:-}" = skip ]; then
-        why="DEVOPS_LABS_FRIENDLY_NAME=skip was set"
-    elif [ "$os" != macos ] && [ "$os" != linux ]; then
-        why="this installer cannot add names on this system (on Windows, install.ps1 can)"
-    elif [ ! -f "$HOSTS_FILE" ]; then
-        why="there is no hosts file at $HOSTS_FILE"
-    elif [ -w "$HOSTS_FILE" ]; then
-        need_sudo=0
-    elif [ "$HOSTS_FILE" != "$SYSTEM_HOSTS_FILE" ]; then
-        why="the hosts file $HOSTS_FILE (set with DEVOPS_LABS_HOSTS_FILE) cannot be written, and administrator rights are used for $SYSTEM_HOSTS_FILE only"
-    elif command -v sudo >/dev/null 2>&1; then
-        need_sudo=1
-    else
-        why="this computer has no sudo to make the change"
-    fi
-    if [ -z "$why" ]; then
-        rc=0
-        if [ "$need_sudo" = 0 ]; then
-            hosts_edit_with_rights add 2>> "${INSTALL_LOG:-/dev/null}" || rc=$?
-        elif sudo -n true </dev/null 2>/dev/null; then
-            # sudo has a valid ticket (or needs no password here): nothing to ask.
-            hosts_edit add 1 1 2>> "${INSTALL_LOG:-/dev/null}" || rc=$?
-        elif [ "${DEVOPS_LABS_AUTO_INSTALL:-0}" = "1" ]; then
-            why="an unattended install cannot ask for the computer password"
-        elif ! can_prompt; then
-            why="there was no terminal to ask for the computer password (run the installer again in a terminal to add it)"
-        else
-            # sudo shows the one line and reads the answer on the terminal. What it says besides
-            # (a refusal, "not in the sudoers file", the count of wrong tries) goes to the log.
-            echo
-            hosts_edit add 1 0 "$SUDO_ASK_INSTALL" 2>> "${INSTALL_LOG:-/dev/null}" || rc=$?
-            if [ "$rc" = 0 ]; then
-                ok "Done"
-            else
-                refused=1
-            fi
-        fi
-        if [ -z "$why" ] && [ "$rc" != 0 ]; then
-            why="the change was not allowed (no administrator rights, or the password was not accepted; sudo ended with code $rc)"
-        fi
-    fi
-    if [ -z "$why" ]; then
-        state_add HOSTS_LINE 1
-        if hosts_has_line && name_resolves; then
-            use_friendly_name "the name $OPSBENCH_NAME was added to this computer"
-            return 0
-        fi
-        why="it was added, but this computer does not find it yet"
-    fi
-    if [ "$current" = "$OPSBENCH_NAME" ]; then
+    if [ -n "$current" ]; then
         env_unset DEVOPS_LABS_PUBLIC_HOST
     fi
-    NAME_REASON="the name $OPSBENCH_NAME was not added: $why"
-    note "Not adding $OPSBENCH_NAME ($why). OpsBench opens at $DEFAULT_PUBLIC_HOST instead; that is fine."
-    # No address here: the port is not final yet (port 80 is tried when the app starts), and the
-    # closing summary shows the address that was really used.
-    if [ "$refused" = 1 ]; then
-        show_line "    Carrying on without the password. OpsBench works the same."
-    fi
+    NAME_REASON="names ending in .localhost reach this computer by themselves"
+    note "OpsBench opens at $DEFAULT_PUBLIC_HOST; nothing is added to the hosts file."
 }
 
 # ---- start ------------------------------------------------------------------------------------
@@ -2022,6 +2105,85 @@ app_can_fetch_labs() {
     printf '%s' "$flat" | grep -Eq '"[^"]*ghcr\.io[^"]*":\{[^{}]*"auth":"[^"]+"'
 }
 
+# GET /api/license on $1, flattened to one line (no spaces or line ends). Tries for up to 60 seconds,
+# each try capped at 2 seconds so a slow or hung API does not use the whole time on one call (the
+# first start after a fresh download can take a while). Prints nothing when it never answered.
+read_license_status() {
+    local port="$1" tries=0 status=""
+    note "(polling http://localhost:$port/api/license)"
+    while [ $tries -lt 30 ]; do
+        status=$(curl -fsS --max-time 2 "http://localhost:$port/api/license" 2>/dev/null | tr -d ' \n' || true)
+        [ -n "$status" ] && break
+        sleep 2
+        tries=$((tries + 1))
+    done
+    printf '%s' "$status"
+}
+
+# One text field ($1) of the flattened /api/license answer ($2), or nothing.
+license_field() {
+    printf '%s' "$2" | sed -n "s/.*\"$1\":\"\\([^\"]*\\)\".*/\\1/p"
+}
+
+# What the installer does with the kind /api/license answered ($1), its source ($2: account or key)
+# on port $3. Sets LICENSE_NOTE (the app asks for a key) or ACCOUNT_NOTE (the learner finishes in the
+# browser: logging in, moving the account). A kind it does not know stops OpsBench (stop_and_fail).
+handle_license_kind() {
+    local kind="$1" source="$2" port="$3"
+    case "$kind" in
+        licensed)
+            note "License is active."
+            ;;
+        no-key|refused)
+            # The app has its own enter-a-key screen (design section 14), so it keeps running: this
+            # is how a reinstall that carried over an older key ends, and the progress is safe.
+            if [ "$kind" = no-key ]; then
+                LICENSE_NOTE="OpsBench needs your licence key: it asks for it when it opens. Paste the key you were emailed and press Activate. No key yet? Email $SUPPORT."
+            else
+                LICENSE_NOTE="Your licence key was not accepted (keys from before this version no longer work). OpsBench asks for a key when it opens: paste the new key you were emailed and press Activate. No new key yet? Email $SUPPORT."
+            fi
+            note "$LICENSE_NOTE"
+            ;;
+        expired-grace)
+            warn "Your licence has expired. OpsBench keeps working for 3 more days; email $SUPPORT to renew."
+            ;;
+        expired-blocked)
+            stop_and_fail "Your licence has expired. Email $SUPPORT to renew it, then paste the new key into OpsBench (or put it in $INSTALL_DIR/.env) and run the installer again."
+            ;;
+        # OpsBench accounts (docs/ACCOUNTS_DESIGN.md 4): OpsBench is ready, the page in the browser
+        # explains the rest. None of these stops OpsBench.
+        logged-out)
+            ACCOUNT_NOTE="OpsBench opens in your browser. Log in with the email address your invitation was sent to and the temporary password in that email."
+            note "Not logged in yet. $ACCOUNT_NOTE"
+            ;;
+        no-computer-id)
+            ACCOUNT_NOTE="This computer's id could not be read, so OpsBench cannot check your account. Open OpsBench from the launcher; if the page still says so, email $SUPPORT and attach the install log."
+            note "Logged in, but OpsBench has no computer id. $ACCOUNT_NOTE"
+            ;;
+        on-another-computer)
+            ACCOUNT_NOTE="Your account is in use on another computer. The page in your browser offers to move it to this computer, or says how to contact $SUPPORT."
+            note "$ACCOUNT_NOTE"
+            ;;
+        activation-pending)
+            if [ "$source" = account ]; then
+                ACCOUNT_NOTE="You are logged in. OpsBench needs the internet once to finish setting up your account: connect to the internet and the page in your browser carries on by itself."
+                note "Logged in, waiting for the internet. $ACCOUNT_NOTE"
+            else
+                note "Unexpected license state '$kind' (source '$source') from http://localhost:$port/api/license"
+                stop_and_fail "OpsBench answered in a way this installer does not know. Email $SUPPORT and attach the install log."
+            fi
+            ;;
+        "")
+            note "The API never responded on http://localhost:$port/api/license after 60s."
+            stop_and_fail "OpsBench started but did not answer within a minute. Run the installer again; if it happens again, email $SUPPORT and attach the install log."
+            ;;
+        *)
+            note "Unexpected license state '$kind' from http://localhost:$port/api/license"
+            stop_and_fail "OpsBench answered in a way this installer does not know. Email $SUPPORT and attach the install log."
+            ;;
+    esac
+}
+
 start_stack() {
     # Lab containers this install's app started are removed BEFORE the pull+recreate, so no running
     # lesson keeps a stale image alive (a learner upgrading would otherwise see the new API talking
@@ -2040,7 +2202,9 @@ start_stack() {
     # and no sign-in it can read), or with DEVOPS_LABS_PRELOAD_LABS=1, every lab image is pulled
     # here, as before. The engine's raw output (image names, megabytes) goes to the log; the screen
     # shows one line.
-    local pull_what="api" pull_rc=0 preload=0
+    local pull_what="api" pull_rc=0 preload=0 images_before
+    # What is here before the downloads, so the copies they replace can be removed afterwards (OPSB-21).
+    images_before=$(opsbench_images)
     if [ "${DEVOPS_LABS_PRELOAD_LABS:-0}" = 1 ]; then
         preload=1
     elif ! app_can_fetch_labs; then
@@ -2087,20 +2251,8 @@ start_stack() {
             || fail "OpsBench did not start. Run the installer again; if it happens again, email $SUPPORT and attach the install log."
     fi
 
-    # Reclaim disk from the previous version's now-untagged image layers. `docker
-    # compose pull` replaces tags like `devops-labs-api:0` in place, which leaves
-    # the OLD layers dangling (no tag, no running container). After enough
-    # upgrades a single customer accumulates 10-20 GB of these; one real user
-    # reclaimed 16.75 GB with `docker system prune -a` after running the labs
-    # for a few weeks. `image prune -f` only touches dangling images; it never
-    # removes a tagged image or anything a container is using, so it's safe to
-    # run every install. Build cache follows the same lifecycle on local dev,
-    # but customers using prebuilt images never touch it.
-    local reclaimed
-    reclaimed=$(docker image prune -f 2>&1 | sed -n 's/.*Total reclaimed space: \(.*\)/\1/p')
-    if [ -n "$reclaimed" ] && [ "$reclaimed" != "0B" ]; then
-        note "Reclaimed $reclaimed of disk from old image layers."
-    fi
+    # Free the disk the replaced versions used (OPSB-21): only OpsBench's own old copies.
+    remove_replaced_copies "$images_before"
     note "Confirming the license took effect"
     local port
     # env_get strips CR, whitespace and quotes. Without this, a Windows-style line
@@ -2113,23 +2265,8 @@ start_stack() {
             fail "The port in OpsBench's settings is not a number (DEVOPS_LABS_PORT='$port' in $INSTALL_DIR/.env). Fix it and run the installer again."
             ;;
     esac
-    note "(polling http://localhost:$port/api/license)"
-    # Poll /api/license for up to 60s. Each attempt caps at 2s so a slow or
-    # hung API doesn't blow the whole budget on one call. First-start boots
-    # can take a while after a cold image pull.
-    local tries=0 status=""
-    while [ $tries -lt 30 ]; do
-        status=$(curl -fsS --max-time 2 "http://localhost:$port/api/license" 2>/dev/null | tr -d ' \n' || true)
-        [ -n "$status" ] && break
-        sleep 2
-        tries=$((tries + 1))
-    done
-    local kind
-    kind=$(printf '%s' "$status" | sed -n 's/.*"kind":"\([^"]*\)".*/\1/p')
-    # Teardown helper: a bad license state should leave nothing half-running.
-    # Dumps the last 40 lines of the api log first so the user sees what
-    # actually went wrong (an expired key, a crash, a port conflict etc.).
-    # The diagnosis (port mapping, the app's last 40 log lines) goes to the install log.
+    # The diagnosis (port mapping, the app's last 40 log lines) goes to the install log, and a bad
+    # licence state leaves nothing half-running.
     stop_and_fail() {
         note "Container port mapping:"
         to_log docker port devops-labs-api-1 || true
@@ -2139,40 +2276,41 @@ start_stack() {
         (cd "$INSTALL_DIR" && to_log docker compose down) || true
         fail "$1"
     }
-    case "$kind" in
-        licensed)
-            note "License is active."
-            ;;
-        no-key|refused)
-            # The app has its own enter-a-key screen (design section 14), so it keeps running: this
-            # is how a reinstall that carried over an older key ends, and the progress is safe.
-            if [ "$kind" = no-key ]; then
-                LICENSE_NOTE="OpsBench needs your licence key: it asks for it when it opens. Paste the key you were emailed and press Activate. No key yet? Email $SUPPORT."
-            else
-                LICENSE_NOTE="Your licence key was not accepted (keys from before this version no longer work). OpsBench asks for a key when it opens: paste the new key you were emailed and press Activate. No new key yet? Email $SUPPORT."
+    local status kind source asked=0
+    while :; do
+        status=$(read_license_status "$port")
+        kind=$(license_field kind "$status")
+        source=$(license_field source "$status")
+        # No key yet, and this app is one from before OpsBench accounts: ask for the key now, as the
+        # installer did before it started OpsBench, and start OpsBench again with it. An app with
+        # accounts answers `logged-out` instead, and no key is asked for.
+        if [ "$kind" = no-key ] && [ "$NEED_KEY" = 1 ] && [ "$asked" = 0 ]; then
+            asked=1
+            # A new app answers `no-key` instead of `logged-out` when it has no computer id: say why
+            # an account cannot be used, so a learner with an invitation is not left guessing.
+            if printf '%s' "$status" | grep -q '"accounts":true'; then
+                warn "This computer's id could not be read, so logging in to an OpsBench account does not work here yet. If you have a licence key, paste it below; if not, press Enter and email $SUPPORT."
             fi
-            note "$LICENSE_NOTE"
-            ;;
-        expired-grace)
-            warn "Your licence has expired. OpsBench keeps working for 3 more days; email $SUPPORT to renew."
-            ;;
-        expired-blocked)
-            stop_and_fail "Your licence has expired. Email $SUPPORT to renew it, then paste the new key into OpsBench (or put it in $INSTALL_DIR/.env) and run the installer again."
-            ;;
-        "")
-            note "The API never responded on http://localhost:$port/api/license after 60s."
-            stop_and_fail "OpsBench started but did not answer within a minute. Run the installer again; if it happens again, email $SUPPORT and attach the install log."
-            ;;
-        *)
-            note "Unexpected license state '$kind' from http://localhost:$port/api/license"
-            stop_and_fail "OpsBench answered in a way this installer does not know. Email $SUPPORT and attach the install log."
-            ;;
-    esac
+            local ask_rc=0
+            ask_license_key || ask_rc=$?
+            if [ "$ask_rc" = 2 ]; then
+                stop_and_fail "Your licence key is needed, and there is no terminal to ask for it. Put it in $INSTALL_DIR/.env as DEVOPS_LABS_LICENSE_KEY=... and run the installer again."
+            fi
+            if [ "$ask_rc" = 0 ]; then
+                busy_start "Starting OpsBench with your licence key..."
+                (cd "$INSTALL_DIR" && to_log docker compose up -d --force-recreate api) \
+                    || stop_and_fail "OpsBench did not start. Run the installer again; if it happens again, email $SUPPORT and attach the install log."
+                continue
+            fi
+        fi
+        break
+    done
+    handle_license_kind "$kind" "$source" "$port"
     compute_final_url "$port"
     busy_end "✓"
 }
 
-# The address to print and open: the name in .env (the friendly name when it was set up), else
+# The address to print and open: a name the learner set in .env, else
 # opsbench.localhost, with the port unless it is 80.
 compute_final_url() {
     local port="$1" host
@@ -2182,21 +2320,35 @@ compute_final_url() {
     esac
     FINAL_URL=$(browser_url "$host" "$port")
     if [ "$FINAL_URL" != "$(public_url "$host" "$port")" ]; then
-        NAME_REASON="$NAME_REASON; your default browser (Safari or another WebKit browser) does not open .localhost names, so the plain localhost address is used"
+        NAME_REASON="$NAME_REASON; Chrome and Edge are not installed and your default browser (Safari or another WebKit browser) does not open .localhost names, so the plain localhost address is used"
     fi
 }
 
 # The address for host $1 and port $2. Safari does not resolve *.localhost names (Apple's networking
 # refuses them), and neither do the other browsers built on Apple's WebKit (DuckDuckGo, Orion). A Mac
-# whose default browser is one of them opens the plain localhost address instead.
+# opens OpsBench in Chrome or Edge when one is installed (open_browser); only a Mac with neither,
+# whose default browser is a WebKit one, opens the plain localhost address instead.
 browser_url() {
     local host="$1" port="$2"
-    if [ "$(detect_os)" = "macos" ] && [ "$host" != "${host%.localhost}" ]; then
+    if [ "$(detect_os)" = "macos" ] && [ "$host" != "${host%.localhost}" ] && [ -z "$(mac_browser_app)" ]; then
         case "$(mac_default_browser)" in
             ''|com.apple.safari*|com.duckduckgo.*|com.kagi.*) host=localhost ;;
         esac
     fi
     public_url "$host" "$port"
+}
+
+# The browser OpsBench opens in on a Mac: Google Chrome when installed, else Microsoft Edge (both open
+# *.localhost names). Prints nothing when neither is installed: the default browser is used.
+mac_browser_app() {
+    local app
+    for app in "Google Chrome" "Microsoft Edge"; do
+        if open -Ra "$app" >/dev/null 2>&1; then
+            printf '%s' "$app"
+            return 0
+        fi
+    done
+    return 0
 }
 
 mac_default_browser() {
@@ -2215,7 +2367,13 @@ open_browser() {
     [ -n "${SSH_CONNECTION:-}${SSH_CLIENT:-}" ] && return 0
     case "$(detect_os)" in
         macos)
-            open "$url" >/dev/null 2>&1 || true
+            local app
+            app=$(mac_browser_app)
+            if [ -n "$app" ]; then
+                open -a "$app" "$url" >/dev/null 2>&1 || open "$url" >/dev/null 2>&1 || true
+            else
+                open "$url" >/dev/null 2>&1 || true
+            fi
             ;;
         linux)
             { command -v xdg-open >/dev/null 2>&1 && xdg-open "$url" >/dev/null 2>&1; } || true
@@ -2267,7 +2425,7 @@ PATH="$PATH:$OPSBENCH_DOCKER_DIR:$HOME/.rd/bin:/usr/local/bin:/opt/homebrew/bin:
 export PATH
 # docker compose reads the environment before .env; .env must be the only source.
 unset DEVOPS_LABS_LICENSE_KEY DEVOPS_LABS_PORT DEVOPS_LABS_PUBLIC_HOST DEVOPS_LABS_ALLOWED_HOSTS DEVOPS_LABS_VERSION \
-    GHCR_TOKEN GHCR_USER
+    GHCR_TOKEN GHCR_USER OPSBENCH_MACHINE_ID
 
 if [ -d "$OPSBENCH_HOME" ]; then
     LOG="$OPSBENCH_HOME/launcher.log"
@@ -2421,6 +2579,19 @@ mac_default_browser() {
         | awk '/LSHandlerRoleAll/ {role=$3} /LSHandlerURLScheme = http;/ {gsub(/[";]/, "", role); print role; exit}'
 }
 
+# OpsBench opens in Google Chrome when installed, else Microsoft Edge (both open *.localhost names);
+# nothing printed means neither is installed and the default browser is used.
+mac_browser_app() {
+    local app
+    for app in "Google Chrome" "Microsoft Edge"; do
+        if open -Ra "$app" >/dev/null 2>&1; then
+            printf '%s' "$app"
+            return 0
+        fi
+    done
+    return 0
+}
+
 name_resolves() {
     case "$OS" in
         Darwin) dscacheutil -q host -a name "$1" 2>/dev/null | grep -q '^ip_address: 127\.0\.0\.1$' ;;
@@ -2441,8 +2612,8 @@ address() {
         localhost|*.localhost) ;;
         *) name_resolves "$host" || host="$OPSBENCH_FALLBACK_HOST" ;;
     esac
-    # Safari and the other WebKit browsers do not open *.localhost names.
-    if [ "$OS" = Darwin ] && [ "$host" != "${host%.localhost}" ]; then
+    # Safari and the other WebKit browsers do not open *.localhost names; Chrome and Edge do.
+    if [ "$OS" = Darwin ] && [ "$host" != "${host%.localhost}" ] && [ -z "$(mac_browser_app)" ]; then
         case "$(mac_default_browser)" in
             ''|com.apple.safari*|com.duckduckgo.*|com.kagi.*) host=localhost ;;
         esac
@@ -2460,7 +2631,16 @@ port_of_env() {
 open_url() {
     log "opening $1"
     case "$OS" in
-        Darwin) with_timeout 30 open "$1" >>"$LOG" 2>&1 ;;
+        Darwin)
+            local app
+            app=$(mac_browser_app)
+            if [ -n "$app" ]; then
+                log "in $app"
+                with_timeout 30 open -a "$app" "$1" >>"$LOG" 2>&1 || with_timeout 30 open "$1" >>"$LOG" 2>&1
+            else
+                with_timeout 30 open "$1" >>"$LOG" 2>&1
+            fi
+            ;;
         Linux) with_timeout 30 xdg-open "$1" >>"$LOG" 2>&1 ;;
         *) return 1 ;;
     esac
@@ -2471,8 +2651,34 @@ do_start() {
     [ -f "$OPSBENCH_HOME/compose.yaml" ] \
         || fail_with "OpsBench's files are missing from $OPSBENCH_HOME. Run the OpsBench installer again to put them back."
     port=$(port_of_env)
+    # The computer id an OpsBench account is tied to, read on every start and never saved
+    # (opsbench_machine_id, above). compose.yaml hands it to the app.
+    local have_id=0 machine_id
+    if machine_id=$(opsbench_machine_id); then
+        export OPSBENCH_MACHINE_ID="$machine_id"
+        have_id=1
+        log "computer id read"
+    else
+        unset OPSBENCH_MACHINE_ID
+        log "This computer's id could not be read, so OpsBench starts without it (logging in to an OpsBench account will not work)."
+    fi
     if runtime_ready && healthy "$port"; then
         log "already running"
+        # OpsBench may have been started another way (by hand, or by an older installer) without this
+        # computer's id. `docker compose up -d` changes nothing when the running container already has
+        # it, and starts it again with the id when not. Never done when the id could not be read: that
+        # would take the id away from a container that has it. OpsBench is already answering here, so a
+        # `docker compose up -d` that goes wrong must not cost the learner the page: it is logged, and
+        # the browser still opens as long as OpsBench still answers.
+        if [ "$have_id" = 1 ]; then
+            cd "$OPSBENCH_HOME" || fail_with "OpsBench's folder $OPSBENCH_HOME cannot be opened."
+            if with_timeout "$COMPOSE_WAIT" docker compose up -d >>"$LOG" 2>&1; then
+                wait_for_health "$port" || fail_with "OpsBench did not answer within $(( (HEALTH_WAIT + 59) / 60 )) minutes."
+            else
+                log "docker compose up -d (to pass the computer id on) did not work; OpsBench was already running"
+                healthy "$port" || fail_with "OpsBench's container did not start."
+            fi
+        fi
     else
         message starting "OpsBench is starting. This can take a few minutes, most of all just after the computer starts. Your browser opens by itself when OpsBench is ready."
         if ! runtime_ready; then
@@ -2547,6 +2753,9 @@ write_launcher_script() {
         printf 'OPSBENCH_DOCKER_DIR=%q\n' "$docker_dir"
         printf 'OPSBENCH_SUPPORT=%q\n' "$SUPPORT"
         printf 'OPSBENCH_FALLBACK_HOST=%q\n' "$DEFAULT_PUBLIC_HOST"
+        echo
+        echo '# The computer id (the same recipe as the installer and the OpsBench app).'
+        declare -f opsbench_machine_id
         launcher_body
     } > "$target.tmp"
     chmod 755 "$target.tmp"
@@ -2814,6 +3023,7 @@ finish() {
     note "OpsBench's folder: $INSTALL_DIR"
     [ -n "$BACKUP_FILE" ] && note "A copy of your progress from before the clean-up: $BACKUP_FILE"
     [ -n "$LICENSE_NOTE" ] && note "Licence: $LICENSE_NOTE"
+    [ -n "$ACCOUNT_NOTE" ] && note "Account: $ACCOUNT_NOTE"
     if [ "$INSTALL_DIR" = "$NEW_DEFAULT_DIR" ] || [ "$INSTALL_DIR" = "$LEGACY_DIR" ]; then
         note "To remove OpsBench later: curl -fsSL $RAW/install.sh | bash -s -- --uninstall"
     else
@@ -2828,6 +3038,9 @@ finish() {
     fi
     if [ -n "$LICENSE_NOTE" ]; then
         show_line "    OpsBench will ask for your licence key when it opens."
+    fi
+    if [ -n "$ACCOUNT_NOTE" ]; then
+        show_line "    $ACCOUNT_NOTE"
     fi
     show_line "    Install log: ${INSTALL_LOG:-(none could be written)}"
     open_browser "$FINAL_URL"
@@ -2865,6 +3078,7 @@ remove_launcher_entries() {
     done
 }
 
+# The line an older version added (new installs add none). Only this step may ask for the password.
 remove_hosts_line() {
     [ -n "$(hosts_marked_lines)" ] || return 0
     local manual="To remove it yourself, delete the line ending in '$HOSTS_MARKER' from $HOSTS_FILE."
@@ -2878,7 +3092,7 @@ remove_hosts_line() {
         return 0
     elif [ "${DEVOPS_LABS_AUTO_INSTALL:-0}" = "1" ]; then
         hosts_edit remove 1 1 && { ok "Removed the OpsBench line from $HOSTS_FILE"; return 0; }
-    elif can_prompt && ask_enter_or_skip "OpsBench added the name $OPSBENCH_NAME to this computer. Removing it needs your password once. Press Enter to continue or S to skip."; then
+    elif can_prompt && ask_enter_or_skip "An older OpsBench added the name $OLD_HOSTS_NAME to this computer. Removing it needs your password once. Press Enter to continue or S to skip."; then
         hosts_edit remove 1 && { ok "Removed the OpsBench line from $HOSTS_FILE"; return 0; }
     fi
     warn "The OpsBench line in $HOSTS_FILE was left in place. $manual"
@@ -2909,7 +3123,7 @@ undo_start_at_login() {
 
 uninstall_main() {
     say "Removing OpsBench from this computer"
-    if ! confirm "Remove OpsBench (the app, its shortcuts, the name it added and the login item it turned on)? Your progress is kept unless you also choose to delete it. [y/N]:" N; then
+    if ! confirm "Remove OpsBench (the app, its shortcuts and the login item it turned on)? Your progress is kept unless you also choose to delete it. [y/N]:" N; then
         echo "    Nothing was changed."
         return 0
     fi
@@ -2938,6 +3152,10 @@ uninstall_main() {
     recorded=$(state_get PUBLIC_HOST)
     if [ -n "$recorded" ] && [ "$(env_get DEVOPS_LABS_PUBLIC_HOST)" = "$recorded" ]; then
         env_unset DEVOPS_LABS_PUBLIC_HOST
+    fi
+    recorded=$(state_get ALLOWED_HOST)
+    if [ -n "$recorded" ] && ! hosts_maps_old_name; then
+        allowed_hosts_remove "$recorded"
     fi
     rm -f "$(state_file)" "$INSTALL_DIR/launcher.log" "$INSTALL_DIR/launcher.log.previous"
     if [ "$wipe" = 1 ] && { [ "$INSTALL_DIR" -ef "$HOME" ] || [ "$INSTALL_DIR" -ef / ]; }; then
@@ -2970,6 +3188,8 @@ main() {
         return
     fi
     check_prereqs
+    # Before anything starts OpsBench: every `docker compose` below passes the computer id on.
+    export_machine_id
     choose_reinstall_mode
     apply_reinstall_mode
     ghcr_login

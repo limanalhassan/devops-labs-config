@@ -11,9 +11,10 @@
 #   3. Downloads compose.yaml and .env.example into %USERPROFILE%\opsbench\ (an older install in
 #      %USERPROFILE%\devops-labs that is upgraded stays there).
 #   4. Asks for your license key, writes .env, picks the port (80 if it can be used).
-#   5. Adds a friendly name ($OpsBenchName below) to this computer: one Windows "allow changes"
-#      prompt unless the session is already elevated; when that cannot be done it carries on with
-#      opsbench.localhost.
+#   5. Chooses the address: http://opsbench.localhost (with :<port> unless the port is 80). Names
+#      ending in .localhost reach this computer by themselves, so nothing is added to the hosts file
+#      and Windows asks for nothing. An older install that has the hosts-file name ($OldHostsName
+#      below) keeps answering at it; its shortcuts move to opsbench.localhost.
 #   6. Pulls the app's image and starts it. The app prepares the lab images itself, in the background
 #      (since v0.13.0); lab images already on this computer (an upgrade) are refreshed here, so the
 #      new app never runs old labs. The app signs in with the access code, which is kept in .env and
@@ -26,14 +27,14 @@
 #
 # Re-run any time. Existing .env values survive, the port included.
 #
-# Remove OpsBench (the shortcuts, the hosts-file name, the login item this installer turned on):
+# Remove OpsBench (the shortcuts, the login item this installer turned on, and the hosts-file name an
+# older version added; removing that one may show the Windows "allow changes" prompt):
 #   $env:DEVOPS_LABS_UNINSTALL = '1'; irm https://raw.githubusercontent.com/limanalhassan/devops-labs-config/main/install.ps1 | iex
 #
 # Paths you can point somewhere else (used for testing, so the real ones are never touched):
 #   DEVOPS_LABS_HOME, DEVOPS_LABS_HOSTS_FILE, DEVOPS_LABS_START_MENU_DIR, DEVOPS_LABS_DESKTOP_DIR,
 #   DEVOPS_LABS_STARTUP_DIR, DEVOPS_LABS_DOCKER_SETTINGS (only ever read), DEVOPS_LABS_RAW.
-# DEVOPS_LABS_FRIENDLY_NAME=skip does not add the hosts-file name (unattended installs and tests):
-# OpsBench opens at opsbench.localhost, and nothing about it is shown.
+# DEVOPS_LABS_HOSTS_FILE is read to find an older install's name and edited only by the uninstall.
 # DEVOPS_LABS_PRELOAD_LABS=1 also pulls every lab image during the install (support, or a slow line
 # you want done in one go). Without it the app is pulled, plus the lab images that are already here
 # (an upgrade); the app fetches the rest itself.
@@ -69,14 +70,12 @@ try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::S
 # Windows or not (a test run on macOS). $IsWindows does not exist in Windows PowerShell 5.1.
 $script:OnWindows = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT)
 
-# The name OpsBench offers to add to this computer's hosts file, so one address works in every
-# browser, offline. Change it HERE only: the hosts line, .env, the launcher, the uninstaller and the
-# messages all follow this variable. .teach is not a real internet ending today (checked: NXDOMAIN),
-# so the name works only through the hosts-file line; when that step is skipped the address stays
-# opsbench.localhost. Never use .local or a real ending such as .app or .dev (browsers force HTTPS
-# there). Because .teach is not a known ending, a browser may treat a typed "opsbench.teach" as a
-# search, so every address is printed and opened with http:// in front.
-$OpsBenchName = "opsbench.teach"
+# The name older versions of this installer added to the hosts file, in the line
+# "127.0.0.1 opsbench.teach # OpsBench". New installs no longer add it: plain http://opsbench.teach
+# shows "Not Secure" in browsers, and it needed the Windows "allow changes" prompt. It returns with a
+# certificate in the packaged installer (issue #50). It is kept here so an upgrade keeps answering at
+# it where the line exists (never removed on upgrade), and so the uninstall removes the line.
+$OldHostsName = "opsbench.teach"
 # Every hosts line this installer writes ends with this marker; it is how the line is found again.
 $HostsMarker = "# OpsBench"
 
@@ -120,9 +119,10 @@ $MinRamGb = 8
 # Port order for a NEW install: 80 (the address needs no port) if it really works, else 8224, else
 # the next free port after it. An existing install keeps the port already in its .env.
 $FallbackPort = 8224
-# The fallback address when the hosts-file name is not set up: http://opsbench.localhost:<port>.
-# Names ending in .localhost reach this computer by themselves, and http://localhost:<port> keeps
-# working everywhere.
+# The address OpsBench opens at: http://opsbench.localhost, with :<port> unless the port is 80.
+# Names ending in .localhost reach this computer in Chrome, Edge and Firefox by themselves (no hosts
+# file), and http://localhost:<port> keeps working everywhere. The installer's own checks always use
+# 127.0.0.1, never this name.
 $DefaultPublicHost = "opsbench.localhost"
 # Records what this installer turned on, so the uninstaller undoes exactly that.
 $StateFileName = ".opsbench-installed"
@@ -139,6 +139,11 @@ $script:NameReason = ""
 $script:LoginReport = ""
 $script:FinalUrl = ""
 $script:RuntimeKind = "docker"
+# What to do in the browser when OpsBench uses accounts (logging in, moving the account): one line for
+# the final message, set from the kind /api/license answers.
+$script:AccountNote = ""
+# $true when the install has no licence key yet: Start-Stack asks for one only if the app wants it.
+$script:NeedKey = $false
 
 # Drop any inherited DEVOPS_LABS_* process env vars. Docker compose checks the
 # process env BEFORE the .env file, so a stale empty value from a prior shell
@@ -151,6 +156,8 @@ $env:DEVOPS_LABS_HOME = $null
 $env:DEVOPS_LABS_VERSION = $null
 $env:DEVOPS_LABS_PUBLIC_HOST = $null
 $env:DEVOPS_LABS_ALLOWED_HOSTS = $null
+# The computer id is read from the computer itself (Set-MachineIdEnv), never taken from the environment.
+$env:OPSBENCH_MACHINE_ID = $null
 # A project name or compose file left in the environment would win over compose.yaml's own
 # `name: devops-labs`, and the app would start with a new, empty data volume next to the one that
 # holds the progress.
@@ -277,7 +284,7 @@ function Fail ($m) {
     throw "OpsBench install stopped: $m"
 }
 
-# Runs a step OpsBench works without (a shortcut, start at login, the friendly name, tidying up). If
+# Runs a step OpsBench works without (a shortcut, start at login, the address, tidying up). If
 # it goes wrong, the reason is shown and logged with its line, and the install carries on.
 function Invoke-Optional ($what, [scriptblock]$body) {
     try { & $body }
@@ -553,6 +560,51 @@ function Fetch-Files {
 
 # ---- .env and state helpers --------------------------------------------------------------------
 
+# ---- the computer id ---------------------------------------------------------------------------
+# The id an OpsBench account is tied to (docs/ACCOUNTS_DESIGN.md 3.4). The same recipe in install.sh,
+# install.ps1 and the OpsBench app: the computer's own id, trimmed of spaces and line ends, then
+# SHA-256 of the UTF-8 text "opsbench:" + id, as 64 lower case hex. The raw id never leaves the
+# computer. Read on every start, never saved (not in .env, not in the data folder).
+# Windows: MachineGuid in HKLM\SOFTWARE\Microsoft\Cryptography, as stored. Read through the 64-bit
+# view of the registry, so a 32-bit PowerShell on 64-bit Windows reads the same value (its own view
+# has no MachineGuid); on 32-bit Windows that view is the only one. Windows PowerShell 5.1 syntax
+# only. Returns $null when the id cannot be read. This function is copied into the launcher as it is
+# (Write-LauncherScript), so it uses nothing else from this file.
+function Get-OpsBenchMachineId {
+    $raw = $null
+    try {
+        $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        try {
+            $crypto = $hklm.OpenSubKey('SOFTWARE\Microsoft\Cryptography')
+            if ($crypto) {
+                try { $raw = $crypto.GetValue('MachineGuid') } finally { $crypto.Close() }
+            }
+        } finally { $hklm.Close() }
+    } catch { $raw = $null }
+    if ($null -eq $raw) { return $null }
+    $raw = "$raw".Trim()
+    if (-not $raw) { return $null }
+    # A computer where SHA-256 cannot be made (a policy that blocks it) counts as "cannot be read".
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { $hash = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes('opsbench:' + $raw)) } finally { $sha.Dispose() }
+        return (-join ($hash | ForEach-Object { $_.ToString('x2') }))
+    } catch { return $null }
+}
+
+# Put the computer id in this process's environment, where every `docker compose` the installer runs
+# reads it (compose.yaml hands OPSBENCH_MACHINE_ID to the app). Never written to .env.
+function Set-MachineIdEnv {
+    $id = Get-OpsBenchMachineId
+    if ($id) {
+        $env:OPSBENCH_MACHINE_ID = $id
+        Note "Computer id read (it is passed to OpsBench on every start, never saved)."
+    } else {
+        $env:OPSBENCH_MACHINE_ID = $null
+        Warn "This computer's id could not be read, so OpsBench starts without it (logging in to an OpsBench account will not work until it can be read)."
+    }
+}
+
 function Get-EnvValue ($key) {
     $file = Join-Path $InstallDir ".env"
     if (-not (Test-Path $file)) { return "" }
@@ -611,6 +663,16 @@ function Add-State ($key, $value) {
     # UTF-8 without a BOM (5.1's Add-Content would write the ANSI code page, and a path with a letter
     # outside it, such as a user name in another script, would come back as "?").
     [IO.File]::AppendAllText((Join-Path $InstallDir $StateFileName), "$key=$value" + [Environment]::NewLine, $script:Utf8NoBom)
+}
+
+# Forget $key: only for a setting that is no longer on (the old name once its hosts line is gone).
+function Remove-State ($key) {
+    $file = Join-Path $InstallDir $StateFileName
+    if (-not (Test-Path $file)) { return }
+    $keep = @(Get-Content $file -Encoding UTF8 | Where-Object { -not $_.StartsWith("$key=", [StringComparison]::Ordinal) })
+    $text = ""
+    foreach ($l in $keep) { $text += $l + [Environment]::NewLine }
+    [IO.File]::WriteAllText($file, $text, $script:Utf8NoBom)
 }
 
 # http://<name> when the port is 80, otherwise http://<name>:<port>. Always with http:// in front: a
@@ -1205,6 +1267,13 @@ function Choose-Port {
     Set-EnvValue 'DEVOPS_LABS_PORT' $port
 }
 
+# Save a licence key in .env, as the installer always has.
+function Save-LicenseKey ($key) {
+    Set-EnvValue 'DEVOPS_LABS_LICENSE_KEY' $key
+    Note "License key saved in .env."
+    if ("$key".Trim()) { Ok "Licence key saved" }
+}
+
 function Write-Env {
     $envFile = Join-Path $InstallDir ".env"
     Note "Writing $envFile"
@@ -1214,14 +1283,14 @@ function Write-Env {
     }
     if ($hasKey) {
         Note "An existing .env already has a license key; keeping it. Delete it to redo."
+    } elseif ($env:DEVOPS_LABS_LICENSE_KEY) {
+        Save-LicenseKey $env:DEVOPS_LABS_LICENSE_KEY
     } else {
-        $key = $env:DEVOPS_LABS_LICENSE_KEY
-        if (-not $key) {
-            $key = Read-Host "    Paste the licence key you were emailed (it starts with eyJ)"
-        }
-        Set-EnvValue 'DEVOPS_LABS_LICENSE_KEY' $key
-        Note "License key saved in .env."
-        if ("$key".Trim()) { Ok "Licence key saved" }
+        # No key yet. An app with OpsBench accounts needs none (the learner logs in in the browser),
+        # an older app asks for one: Start-Stack starts it first, reads /api/license, and asks for the
+        # key only when the app says `no-key`.
+        $script:NeedKey = $true
+        Note "No licence key yet: OpsBench starts first, then the installer asks for a key only if this version of OpsBench needs one."
     }
     # The access code that was just accepted is kept in .env too (issue #92): compose.yaml hands it to
     # the app, which signs in with it to prepare the labs itself, whatever the engine keeps its own
@@ -1233,12 +1302,14 @@ function Write-Env {
     Choose-Port
 }
 
-# ---- the friendly name (hosts file) ------------------------------------------------------------
+# ---- the address, and the hosts-file name of older installs ------------------------------------
 
-function Get-HostsLine { "127.0.0.1 $OpsBenchName $HostsMarker" }
+function Get-HostsLine { "127.0.0.1 $OldHostsName $HostsMarker" }
 
-# The hosts-file edit. It runs in an elevated PowerShell (one Windows "allow changes" prompt), or
-# directly when the file is writable (an administrator console, or a test copy). It adds or removes
+# The hosts-file edit. The install never runs it; the uninstall runs it to remove the line an older
+# version added (and the packaged installer, issue #50, may use it to add a name). It runs in an
+# elevated PowerShell (one Windows "allow changes" prompt), or directly when the file is writable (an
+# administrator console, or a test copy). It adds or removes
 # only lines that end with the marker, keeps every other line byte for byte (each line keeps its own
 # line ending), and rewrites the same file, so its permissions stay as they were.
 $HostsEditScript = @'
@@ -1362,82 +1433,69 @@ function Test-HostsHasLine {
     return ($lines.Count -eq 1 -and $lines[0] -eq (Get-HostsLine))
 }
 
-# Does this computer find the name? Tries for a few seconds: Windows may take a moment to notice.
-function Test-NameResolves {
-    for ($i = 0; $i -lt 5; $i++) {
-        try {
-            $addrs = [System.Net.Dns]::GetHostAddresses($OpsBenchName)
-            if ($addrs | Where-Object { $_.ToString() -eq '127.0.0.1' }) { return $true }
-        } catch { }
-        Start-Sleep -Seconds 1
+# Does a line in the hosts file send $OldHostsName to this computer? Any line that is not commented
+# out, whose address is 127.0.0.1 and whose names include the name, so a line whose spacing or
+# comment was edited by hand counts too. Without such a line the name would be looked up on the
+# internet, so the app must not answer to it.
+function Test-HostsMapsOldName {
+    if (-not (Test-Path $HostsFile)) { return $false }
+    foreach ($l in (Get-Content $HostsFile)) {
+        $t = $l
+        $i = $t.IndexOf('#')
+        if ($i -ge 0) { $t = $t.Substring(0, $i) }
+        $f = @($t.Trim() -split '\s+' | Where-Object { $_ })
+        if ($f.Count -ge 2 -and $f[0] -eq '127.0.0.1') {
+            for ($k = 1; $k -lt $f.Count; $k++) { if ($f[$k] -eq $OldHostsName) { return $true } }
+        }
     }
     return $false
 }
 
-function Use-FriendlyName ($why) {
-    if ((Get-EnvValue 'DEVOPS_LABS_PUBLIC_HOST') -ne $OpsBenchName) { Set-EnvValue 'DEVOPS_LABS_PUBLIC_HOST' $OpsBenchName }
-    Add-State 'PUBLIC_HOST' $OpsBenchName
-    $script:NameReason = $why
-    Note "OpsBench opens at the name $OpsBenchName ($why)."
+# Adds $name to DEVOPS_LABS_ALLOWED_HOSTS in .env (a comma-separated list), keeping the names already
+# there. The app answers to every name in it.
+function Add-AllowedHost ($name) {
+    $list = @((Get-EnvValue 'DEVOPS_LABS_ALLOWED_HOSTS') -split ',' | Where-Object { $_ })
+    if ($list -contains $name) { return }
+    Set-EnvValue 'DEVOPS_LABS_ALLOWED_HOSTS' ((@($list) + $name) -join ',')
 }
 
-# Section 15 A of the design: the hosts-file name is the normal path, not a choice. Nothing is asked
-# when this session may already write the file (elevated, or a packaged installer); otherwise one
-# short line comes before the Windows "allow changes" prompt. When it cannot be done (the prompt
-# declined, no administrator rights, no window, an unattended run, DEVOPS_LABS_FRIENDLY_NAME=skip) the
-# install goes on with opsbench.localhost and the reason is in the log. The screen shows one plain
-# line, and only when the Windows prompt was shown; the closing summary names the address either way.
+# Takes $name out of DEVOPS_LABS_ALLOWED_HOSTS in .env; the other names stay.
+function Remove-AllowedHost ($name) {
+    $list = @((Get-EnvValue 'DEVOPS_LABS_ALLOWED_HOSTS') -split ',' | Where-Object { $_ })
+    if (-not ($list -contains $name)) { return }
+    $kept = @($list | Where-Object { $_ -ne $name })
+    if ($kept.Count -gt 0) { Set-EnvValue 'DEVOPS_LABS_ALLOWED_HOSTS' ($kept -join ',') } else { Remove-EnvValue 'DEVOPS_LABS_ALLOWED_HOSTS' }
+}
+
+# The address is http://opsbench.localhost (issue #96): nothing is added to the hosts file and
+# nothing is asked. Two cases are kept as they were:
+#   - a name the learner set in .env themselves (DEVOPS_LABS_PUBLIC_HOST) wins;
+#   - an older install whose hosts file still sends $OldHostsName to 127.0.0.1 keeps answering at
+#     it: the name moves from DEVOPS_LABS_PUBLIC_HOST to DEVOPS_LABS_ALLOWED_HOSTS, so the app still
+#     accepts it while the shortcuts and the printed address move to opsbench.localhost. The hosts
+#     line is never removed on upgrade. Only while that line is there: once it is gone, a later run
+#     takes the name back out (names the learner added stay).
 function Setup-FriendlyName {
     Note "Choosing the address OpsBench opens at"
-    $asked = $false
     $current = Get-EnvValue 'DEVOPS_LABS_PUBLIC_HOST'
-    if ($current -and $current -ne $OpsBenchName -and $current -ne $DefaultPublicHost -and $current -ne (Get-State 'PUBLIC_HOST')) {
+    if ($current -and $current -ne $OldHostsName -and $current -ne $DefaultPublicHost -and $current -ne (Get-State 'PUBLIC_HOST')) {
         $script:NameReason = "you set the name $current in .env"
         Note "Keeping your own name $current from .env."
         return
     }
-    if ((Test-HostsHasLine) -and (Test-NameResolves)) {
-        Use-FriendlyName "the name $OpsBenchName is already set up on this computer"
-        return
+    if (Test-HostsMapsOldName) {
+        Add-AllowedHost $OldHostsName
+        Add-State 'ALLOWED_HOST' $OldHostsName
+        Note "The name $OldHostsName an older version set up keeps working; the hosts file is left as it is."
+    } elseif (Get-State 'ALLOWED_HOST') {
+        # The line is gone (removed by hand): the name now means a computer on the internet.
+        Remove-AllowedHost (Get-State 'ALLOWED_HOST')
+        Remove-State 'ALLOWED_HOST'
+        Note "The hosts-file line for $OldHostsName is gone, so OpsBench no longer answers at that name."
     }
-    $why = ""
-    $allowElevation = $true
-    if ($env:DEVOPS_LABS_FRIENDLY_NAME -eq 'skip') {
-        $why = "DEVOPS_LABS_FRIENDLY_NAME=skip was set"
-    } elseif (-not (Test-Path $HostsFile)) {
-        $why = "there is no hosts file at $HostsFile"
-    } elseif ((Test-IsAdmin) -or (Test-CanWriteFile $HostsFile)) {
-        # Already allowed to write it: nothing to ask.
-    } elseif ($env:DEVOPS_LABS_AUTO_INSTALL -eq '1') {
-        $why = "an unattended install cannot show the Windows prompt"
-    } elseif (-not (Test-CanPrompt)) {
-        $why = "there was no window to show the Windows prompt in (run the installer again in PowerShell to add it)"
-    } else {
-        Show-Line ""
-        Show-Line "    Windows will now ask you to allow OpsBench to finish setting up."
-        $asked = $true
-    }
-    if (-not $why) {
-        if (Invoke-HostsEdit 'add' $allowElevation) {
-            Add-State 'HOSTS_LINE' '1'
-            if ($asked) { Ok "Done" }
-            $asked = $false
-            if ((Test-HostsHasLine) -and (Test-NameResolves)) {
-                Use-FriendlyName "the name $OpsBenchName was added to this computer"
-                return
-            }
-            $why = "it was added, but this computer does not find it yet"
-        } else {
-            $why = "the change was not allowed (no administrator rights, or the Windows prompt was declined)"
-        }
-    }
-    if ($current -eq $OpsBenchName) { Remove-EnvValue 'DEVOPS_LABS_PUBLIC_HOST' }
-    $script:NameReason = "the name $OpsBenchName was not added: $why"
-    Note "Not adding $OpsBenchName ($why). OpsBench opens at $DefaultPublicHost instead; that is fine."
-    # No address here: the port is not final yet (port 80 is tried when the app starts), and the
-    # closing summary shows the address that was really used.
-    # $asked is still set only when the Windows prompt was shown and the change was not made.
-    if ($asked) { Show-Line "    Carrying on without that. OpsBench works the same." }
+    if ($current) { Remove-EnvValue 'DEVOPS_LABS_PUBLIC_HOST' }
+    $script:NameReason = "names ending in .localhost reach this computer by themselves"
+    Note "OpsBench opens at $DefaultPublicHost; nothing is added to the hosts file."
 }
 
 # ---- start -------------------------------------------------------------------------------------
@@ -1548,6 +1606,66 @@ function Test-AppCanFetchLabs {
     return $false
 }
 
+# GET /api/license on $port, trying for up to 60 seconds (the first start after a fresh download can
+# be slow). Returns the answer, or $null when it never answered.
+function Get-LicenseStatus ($port) {
+    Note "(polling http://127.0.0.1:$port/api/license)"
+    $status = $null
+    for ($i = 0; $i -lt 30; $i++) {
+        try {
+            $status = Invoke-RestMethod -UseBasicParsing -Uri "http://127.0.0.1:$port/api/license" -TimeoutSec 5
+            if ($status) { break }
+        } catch { }
+        Step-Busy
+        Start-Sleep -Seconds 2
+    }
+    return $status
+}
+
+# What the installer does with the /api/license answer ($status) on $port. Sets LicenseNote (the app
+# asks for a key) or AccountNote (the learner finishes in the browser: logging in, moving the account).
+# A kind it does not know stops OpsBench (Stop-AndFail, defined in Start-Stack, which calls this).
+function Use-LicenseKind ($status, $port) {
+    if (-not $status) {
+        Note "The API never responded on http://127.0.0.1:$port/api/license after 60s."
+        Stop-AndFail "OpsBench started but did not answer within a minute. Run the installer again; if it keeps happening, email $Support with the log file named below."
+        return
+    }
+    switch ($status.kind) {
+        "licensed"        { Note "License is active." }
+        # The app has its own enter-a-key screen (design section 14), so it keeps running: this
+        # is how a reinstall that carried over an older key ends, and the progress is safe.
+        "no-key"          { $script:LicenseNote = "OpsBench needs your licence key: it asks for it when it opens. Paste the key you were emailed and press Activate. No key yet? Email $Support."; Note $script:LicenseNote }
+        "refused"         { $script:LicenseNote = "Your licence key was not accepted (keys from before this version no longer work). OpsBench asks for a key when it opens: paste the new key you were emailed and press Activate. No new key yet? Email $Support."; Note $script:LicenseNote }
+        "expired-grace"   { Warn "Your licence has expired. OpsBench keeps working for 3 more days; email $Support to renew." }
+        "expired-blocked" { Stop-AndFail "Your licence has expired. Email $Support to renew it, then paste the new key into OpsBench (or put it in $InstallDir\.env) and run the installer again." }
+        # OpsBench accounts (docs/ACCOUNTS_DESIGN.md 4): OpsBench is ready, the page in the browser
+        # explains the rest. None of these stops OpsBench.
+        "logged-out" {
+            $script:AccountNote = "OpsBench opens in your browser. Log in with the email address your invitation was sent to and the temporary password in that email."
+            Note "Not logged in yet. $($script:AccountNote)"
+        }
+        "no-computer-id" {
+            $script:AccountNote = "This computer's id could not be read, so OpsBench cannot check your account. Open OpsBench from the Start menu; if the page still says so, email $Support with the log file named below."
+            Note "Logged in, but OpsBench has no computer id. $($script:AccountNote)"
+        }
+        "on-another-computer" {
+            $script:AccountNote = "Your account is in use on another computer. The page in your browser offers to move it to this computer, or says how to contact $Support."
+            Note $script:AccountNote
+        }
+        "activation-pending" {
+            if ($status.source -eq 'account') {
+                $script:AccountNote = "You are logged in. OpsBench needs the internet once to finish setting up your account: connect to the internet and the page in your browser carries on by itself."
+                Note "Logged in, waiting for the internet. $($script:AccountNote)"
+            } else {
+                Note "Unexpected license state '$($status.kind)' (source '$($status.source)') from http://127.0.0.1:$port/api/license"
+                Stop-AndFail "OpsBench answered in a way this installer does not know. Email $Support with the log file named below."
+            }
+        }
+        default           { Note "Unexpected license state '$($status.kind)' from http://127.0.0.1:$port/api/license"; Stop-AndFail "OpsBench answered in a way this installer does not know. Email $Support with the log file named below." }
+    }
+}
+
 function Start-Stack {
     # Lab containers this install's app started are removed BEFORE the pull+recreate. Otherwise a
     # running lesson keeps a stale sidecar image (e.g. the old Gitea) alive while the api gets
@@ -1648,19 +1766,6 @@ function Start-Stack {
     if ($port -notmatch '^\d+$') {
         Fail "The port in OpsBench's settings is not a number (DEVOPS_LABS_PORT='$port' in $InstallDir\.env). Fix it and run the installer again."
     }
-    Note "(polling http://127.0.0.1:$port/api/license)"
-
-    # Poll /api/license for up to 60s (slow first-start after a cold pull).
-    $status = $null
-    for ($i = 0; $i -lt 30; $i++) {
-        try {
-            $status = Invoke-RestMethod -UseBasicParsing -Uri "http://127.0.0.1:$port/api/license" -TimeoutSec 5
-            if ($status) { break }
-        } catch { }
-        Step-Busy
-        Start-Sleep -Seconds 2
-    }
-
     # The diagnosis (port mapping, the app's last 40 log lines) goes to the install log.
     function Stop-AndFail ($msg) {
         Note "Container port mapping:"
@@ -1677,21 +1782,43 @@ function Start-Stack {
         Fail $msg
     }
 
-    if (-not $status) {
-        Note "The API never responded on http://127.0.0.1:$port/api/license after 60s."
-        Stop-AndFail "OpsBench started but did not answer within a minute. Run the installer again; if it keeps happening, email $Support with the log file named below."
-    } else {
-        switch ($status.kind) {
-            "licensed"        { Note "License is active." }
-            # The app has its own enter-a-key screen (design section 14), so it keeps running: this
-            # is how a reinstall that carried over an older key ends, and the progress is safe.
-            "no-key"          { $script:LicenseNote = "OpsBench needs your licence key: it asks for it when it opens. Paste the key you were emailed and press Activate. No key yet? Email $Support."; Note $script:LicenseNote }
-            "refused"         { $script:LicenseNote = "Your licence key was not accepted (keys from before this version no longer work). OpsBench asks for a key when it opens: paste the new key you were emailed and press Activate. No new key yet? Email $Support."; Note $script:LicenseNote }
-            "expired-grace"   { Warn "Your licence has expired. OpsBench keeps working for 3 more days; email $Support to renew." }
-            "expired-blocked" { Stop-AndFail "Your licence has expired. Email $Support to renew it, then paste the new key into OpsBench (or put it in $InstallDir\.env) and run the installer again." }
-            default           { Note "Unexpected license state '$($status.kind)' from http://127.0.0.1:$port/api/license"; Stop-AndFail "OpsBench answered in a way this installer does not know. Email $Support with the log file named below." }
+    $asked = $false
+    while ($true) {
+        $status = Get-LicenseStatus $port
+        # No key yet, and this app is one from before OpsBench accounts: ask for the key now, as the
+        # installer did before it started OpsBench, and start OpsBench again with it. An app with
+        # accounts answers `logged-out` instead, and no key is asked for.
+        if ($status -and $status.kind -eq 'no-key' -and $script:NeedKey -and -not $asked) {
+            $asked = $true
+            Stop-Busy ""
+            # A new app answers `no-key` instead of `logged-out` when it has no computer id: say why an
+            # account cannot be used, so a learner with an invitation is not left guessing.
+            if ($status.accounts -eq $true) {
+                Warn "This computer's id could not be read, so logging in to an OpsBench account does not work here yet. If you have a licence key, paste it below; if not, press Enter and email $Support."
+            }
+            # Where no question can be asked (PowerShell started with -NonInteractive), Read-Host throws:
+            # stop OpsBench and say what to do, as install.sh does with no terminal.
+            $key = $null
+            $canAsk = $true
+            try { $key = Read-Host "    Paste the licence key you were emailed (it starts with eyJ)" } catch { $canAsk = $false }
+            if (-not $canAsk) {
+                Stop-AndFail "Your licence key is needed, and there is no window to ask for it. Put it in $InstallDir\.env as DEVOPS_LABS_LICENSE_KEY=... and run the installer again."
+            }
+            Save-LicenseKey $key
+            if ("$key".Trim()) {
+                Start-Busy "Starting OpsBench with your licence key..."
+                $savedPreference = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                Push-Location $InstallDir
+                try { $upCode = Invoke-ToLog { docker compose up -d --force-recreate api } }
+                finally { Pop-Location; $ErrorActionPreference = $savedPreference }
+                if ($upCode -ne 0) { Stop-AndFail "OpsBench did not start. Run the installer again; if it keeps happening, email $Support with the log file named below." }
+                continue
+            }
         }
+        break
     }
+    Use-LicenseKind $status $port
     $publicHost = Get-EnvValue 'DEVOPS_LABS_PUBLIC_HOST'
     if ($publicHost -notmatch '^[A-Za-z0-9.-]+$') { $publicHost = $DefaultPublicHost }
     $script:FinalUrl = Get-PublicUrl $publicHost $port
@@ -1724,7 +1851,7 @@ trap {
     continue
 }
 # docker compose reads the environment before .env; .env must be the only source.
-foreach ($n in @('DEVOPS_LABS_LICENSE_KEY', 'DEVOPS_LABS_PORT', 'DEVOPS_LABS_PUBLIC_HOST', 'DEVOPS_LABS_ALLOWED_HOSTS', 'DEVOPS_LABS_VERSION', 'GHCR_TOKEN', 'GHCR_USER')) {
+foreach ($n in @('DEVOPS_LABS_LICENSE_KEY', 'DEVOPS_LABS_PORT', 'DEVOPS_LABS_PUBLIC_HOST', 'DEVOPS_LABS_ALLOWED_HOSTS', 'DEVOPS_LABS_VERSION', 'GHCR_TOKEN', 'GHCR_USER', 'OPSBENCH_MACHINE_ID')) {
     [Environment]::SetEnvironmentVariable($n, $null, 'Process')
 }
 # Opened from a shortcut, PATH may not include the runtimes' tools yet (just after installing).
@@ -1894,8 +2021,34 @@ if (-not (Test-Path (Join-Path $OpsBenchHome 'compose.yaml'))) {
     Fail-With "OpsBench's files are missing from $OpsBenchHome. Run the OpsBench installer again to put them back."
 }
 $port = Get-Port
+# The computer id an OpsBench account is tied to, read on every start and never saved
+# (Get-OpsBenchMachineId, above). compose.yaml hands it to the app; docker inherits it.
+$machineId = Get-OpsBenchMachineId
+if ($machineId) {
+    $env:OPSBENCH_MACHINE_ID = $machineId
+    Write-Log 'computer id read'
+} else {
+    $env:OPSBENCH_MACHINE_ID = $null
+    Write-Log "This computer's id could not be read, so OpsBench starts without it (logging in to an OpsBench account will not work)."
+}
 if ((Test-RuntimeReady) -and (Test-Healthy $port)) {
     Write-Log 'already running'
+    # OpsBench may have been started another way (by hand, or by an older installer) without this
+    # computer's id. `docker compose up -d` changes nothing when the running container already has it,
+    # and starts it again with the id when not. Never done when the id could not be read: that would
+    # take the id away from a container that has it.
+    # OpsBench is already answering here, so a `docker compose up -d` that goes wrong must not cost the
+    # learner the page: it is logged, and the browser still opens as long as OpsBench still answers.
+    if ($machineId) {
+        if ((Invoke-Timed $ComposeWait 'docker' @('compose', 'up', '-d')) -eq 0) {
+            if (-not (Wait-Until $HealthWait { Test-Healthy $port })) {
+                Fail-With "OpsBench did not answer within $([math]::Ceiling($HealthWait / 60)) minutes."
+            }
+        } else {
+            Write-Log 'docker compose up -d (to pass the computer id on) did not work; OpsBench was already running'
+            if (-not (Test-Healthy $port)) { Fail-With "OpsBench's container did not start." }
+        }
+    }
 } else {
     Show-Starting 'OpsBench is starting. This can take a few minutes, most of all just after the computer starts. Your browser opens by itself when OpsBench is ready.'
     if (-not (Test-RuntimeReady)) {
@@ -1929,10 +2082,14 @@ function Write-LauncherScript {
         "`$OpsBenchHome = $(Quote-Ps $InstallDir)",
         "`$Runtime = $(Quote-Ps $script:RuntimeKind)",
         "`$Support = $(Quote-Ps $Support)",
-        "`$FallbackHost = $(Quote-Ps $DefaultPublicHost)"
+        "`$FallbackHost = $(Quote-Ps $DefaultPublicHost)",
+        '',
+        '# The computer id (the same recipe as the installer and the OpsBench app).',
+        ('function Get-OpsBenchMachineId {' + ${function:Get-OpsBenchMachineId}.ToString() + '}'),
+        ''
     ) -join "`r`n"
     # UTF-8 with a byte order mark: Windows PowerShell 5.1 reads a BOM-less file as the ANSI code page.
-    [IO.File]::WriteAllText($target, $header + "`r`n" + ($LauncherBody -replace "`r?`n", "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
+    [IO.File]::WriteAllText($target, ($header -replace "`r?`n", "`r`n") + "`r`n" + ($LauncherBody -replace "`r?`n", "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
 }
 
 # A shortcut that runs the launcher with no console window. $action = start|stop.
@@ -2090,6 +2247,7 @@ function Finish {
     Note "OpsBench's folder: $InstallDir"
     if ($script:BackupFile) { Note "A copy of your progress from before the clean-up: $($script:BackupFile)" }
     if ($script:LicenseNote) { Note "Licence: $($script:LicenseNote)" }
+    if ($script:AccountNote) { Note "Account: $($script:AccountNote)" }
     if ($InstallDir -eq $NewDefaultDir -or $InstallDir -eq $LegacyDir) {
         Note ("To remove OpsBench later, run in PowerShell: " + $TlsPrefix + "`$env:DEVOPS_LABS_UNINSTALL = '1'; irm $Raw/install.ps1 | iex")
     } else {
@@ -2099,6 +2257,7 @@ function Finish {
     Say "OpsBench is ready."
     Show-Line "    Open it from the Start menu or the Desktop, or go to $($script:FinalUrl)"
     if ($script:LicenseNote) { Show-Line "    OpsBench will ask for your licence key when it opens." }
+    if ($script:AccountNote) { Show-Line "    $($script:AccountNote)" }
     Show-Line "    Install log: $($script:RunLog)"
     # Auto-open the URL unless the user opted out. On Windows, Start-Process
     # with a URL hands off to the default browser via the shell.
@@ -2116,7 +2275,7 @@ function Uninstall-OpsBench {
     $auto = ($env:DEVOPS_LABS_AUTO_INSTALL -eq '1')
     if (-not $auto) {
         if (-not (Test-CanPrompt)) { Show-Line "    Nothing was changed (no window to ask you)."; return }
-        $ans = Read-Host "    Remove OpsBench (the shortcuts, the name it added and the login item it turned on)? Your progress is kept unless you also choose to delete it. [y/N]"
+        $ans = Read-Host "    Remove OpsBench (the shortcuts and the login item it turned on)? Your progress is kept unless you also choose to delete it. [y/N]"
         if ($ans -notmatch '^(y|yes)$') { Show-Line "    Nothing was changed."; return }
     }
     $wipe = $false
@@ -2152,7 +2311,7 @@ function Uninstall-OpsBench {
         $direct = (Test-IsAdmin) -or (Test-CanWriteFile $HostsFile)
         $allow = $false
         if (-not $direct -and -not $auto -and (Test-CanPrompt)) {
-            Show-Line "    OpsBench added the name $OpsBenchName to this computer. Windows will ask you to allow removing it. Press Enter to continue or S to skip."
+            Show-Line "    An older OpsBench added the name $OldHostsName to this computer. Windows will ask you to allow removing it. Press Enter to continue or S to skip."
             $allow = -not ((Read-Host "    ") -match '^(s|skip|n|no)$')
         }
         if (($direct -or $allow) -and (Invoke-HostsEdit 'remove' $allow)) {
@@ -2173,6 +2332,8 @@ function Uninstall-OpsBench {
 
     $recorded = Get-State 'PUBLIC_HOST'
     if ($recorded -and (Get-EnvValue 'DEVOPS_LABS_PUBLIC_HOST') -eq $recorded) { Remove-EnvValue 'DEVOPS_LABS_PUBLIC_HOST' }
+    $recorded = Get-State 'ALLOWED_HOST'
+    if ($recorded -and -not (Test-HostsMapsOldName)) { Remove-AllowedHost $recorded }
     Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $InstallDir $StateFileName), (Join-Path $InstallDir "launcher.log"), (Join-Path $InstallDir "launcher.log.previous")
     $own = ($InstallDir.TrimEnd('\', '/') -ne "$env:USERPROFILE".TrimEnd('\', '/')) -and ($InstallDir.TrimEnd('\', '/') -notmatch '^[A-Za-z]:$')
     if ($wipe -and -not $own) {
@@ -2267,7 +2428,7 @@ function Invoke-SelfTest {
     }
 
     Step 'quote-ps' { (Quote-Ps "it's") -eq "'it''s'" }
-    Step 'public-url' { ((Get-PublicUrl 'opsbench.teach' 80) -eq 'http://opsbench.teach') -and ((Get-PublicUrl 'opsbench.localhost' 8224) -eq 'http://opsbench.localhost:8224') }
+    Step 'public-url' { ((Get-PublicUrl 'opsbench.localhost' 80) -eq 'http://opsbench.localhost') -and ((Get-PublicUrl 'opsbench.localhost' 8224) -eq 'http://opsbench.localhost:8224') }
 
     $script:InstallDir = Join-Path $work 'install'
     Step 'env-file-utf8-no-bom' {
@@ -2284,8 +2445,45 @@ function Invoke-SelfTest {
         $true
     }
     Step 'env-file-quotes-and-crlf' {
-        [IO.File]::WriteAllText((Join-Path $script:InstallDir '.env'), "OPSBENCH_SELFTEST_Q=`"opsbench.teach`"`r`nOPSBENCH_SELFTEST_P='8224'`r`n")
-        ((Get-EnvValue 'OPSBENCH_SELFTEST_Q') -eq 'opsbench.teach') -and ((Get-EnvValue 'OPSBENCH_SELFTEST_P') -eq '8224')
+        [IO.File]::WriteAllText((Join-Path $script:InstallDir '.env'), "OPSBENCH_SELFTEST_Q=`"opsbench.localhost`"`r`nOPSBENCH_SELFTEST_P='8224'`r`n")
+        ((Get-EnvValue 'OPSBENCH_SELFTEST_Q') -eq 'opsbench.localhost') -and ((Get-EnvValue 'OPSBENCH_SELFTEST_P') -eq '8224')
+    }
+    Step 'allowed-hosts-add-and-remove' {
+        Set-EnvValue 'DEVOPS_LABS_ALLOWED_HOSTS' 'my.name'
+        Add-AllowedHost 'opsbench.teach'
+        Add-AllowedHost 'opsbench.teach'
+        $added = Get-EnvValue 'DEVOPS_LABS_ALLOWED_HOSTS'
+        Remove-AllowedHost 'opsbench.teach'
+        $left = Get-EnvValue 'DEVOPS_LABS_ALLOWED_HOSTS'
+        Remove-AllowedHost 'my.name'
+        $gone = Get-EnvValue 'DEVOPS_LABS_ALLOWED_HOSTS'
+        [Environment]::SetEnvironmentVariable('DEVOPS_LABS_ALLOWED_HOSTS', $null, 'Process')
+        if ($added -ne 'my.name,opsbench.teach') { return "after adding twice: '$added'" }
+        if ($left -ne 'my.name') { return "after removing: '$left'" }
+        if ($gone) { return "after removing the last name: '$gone'" }
+        $true
+    }
+    Step 'hosts-maps-old-name' {
+        $saved = $script:HostsFile
+        $file = Join-Path $work 'hosts-map'
+        $script:HostsFile = $file
+        $cases = @(
+            @("127.0.0.1 opsbench.teach # OpsBench`r`n", $true),
+            @("127.0.0.1`topsbench.teach   # mine`n", $true),
+            @("  127.0.0.1 a.test opsbench.teach`n", $true),
+            @("# 127.0.0.1 opsbench.teach`n", $false),
+            @("10.0.0.1 opsbench.teach`n", $false),
+            @("127.0.0.1 xopsbench.teach opsbench.teach.example`n", $false),
+            @("127.0.0.1 localhost`n", $false)
+        )
+        $bad = ""
+        foreach ($c in $cases) {
+            [IO.File]::WriteAllText($file, $c[0])
+            if ((Test-HostsMapsOldName) -ne $c[1]) { $bad = "wrong answer for: $($c[0].Trim())" }
+        }
+        $script:HostsFile = $saved
+        if ($bad) { return $bad }
+        $true
     }
     Step 'state-file-keeps-any-letter' {
         $v = "C:\Users\Jos" + [char]0x00E9 + [char]0x4E2D + "\Startup\x.lnk"
@@ -2343,6 +2541,14 @@ function Invoke-SelfTest {
         Remove-TreeNoFollow $tree
         if (Test-Path $tree) { return "the folder was not removed" }
         if (-not (Test-Path (Join-Path $keep 'precious.txt'))) { return "the file behind the link was deleted" }
+        $true
+    }
+    Step 'computer-id' {
+        if (-not $script:OnWindows) { return "SKIP: not Windows" }
+        $a = Get-OpsBenchMachineId
+        if (-not $a) { return "the computer id could not be read (MachineGuid)" }
+        if ($a -cnotmatch '^[0-9a-f]{64}$') { return "the computer id is not 64 lower case hex characters" }
+        if ((Get-OpsBenchMachineId) -cne $a) { return "the computer id changed between two reads" }
         $true
     }
     Step 'json-read' {
@@ -2443,14 +2649,16 @@ function Invoke-OpsBenchInstall {
         return
     }
     Check-Prereqs
+    # Before anything starts OpsBench: every `docker compose` below passes the computer id on.
+    Set-MachineIdEnv
     Select-ReinstallMode
     Invoke-ReinstallMode
     Login-Ghcr
     Fetch-Files
     Write-Env
     # From here on, a step OpsBench works without never stops the install (Invoke-Optional): the
-    # friendly name, tidying old images, the shortcuts, start at login.
-    Invoke-Optional "Setting up the name $OpsBenchName" { Setup-FriendlyName }
+    # address, tidying old images, the shortcuts, start at login.
+    Invoke-Optional "Choosing the address" { Setup-FriendlyName }
     Start-Stack
     if ($script:ReinstallMode -in 'clean', 'wipe') { Invoke-Optional "Removing old OpsBench images" { Remove-UnusedOpsBenchImages } }
     Invoke-Optional "Adding the OpsBench shortcuts" { Install-Launcher }

@@ -17,9 +17,10 @@ services:
       - "127.0.0.1:${DEVOPS_LABS_PORT:-8090}:8080"
     environment:
       - DEVOPS_LABS_LICENSE_KEY=${DEVOPS_LABS_LICENSE_KEY}
-      # The friendly name the installer opens (the hosts-file name when it was added, else
-      # opsbench.localhost). The app answers only to this name, opsbench.localhost, localhost and
-      # 127.0.0.1, plus any comma-separated names in DEVOPS_LABS_ALLOWED_HOSTS.
+      # The name the installer opens (opsbench.localhost unless you set your own in .env). The app
+      # answers only to this name, opsbench.localhost, localhost and 127.0.0.1, plus any
+      # comma-separated names in DEVOPS_LABS_ALLOWED_HOSTS (an upgrade from a version that added
+      # opsbench.teach to the hosts file puts that name there).
       - DEVOPS_LABS_PUBLIC_HOST=${DEVOPS_LABS_PUBLIC_HOST:-opsbench.localhost}
       - DEVOPS_LABS_ALLOWED_HOSTS=${DEVOPS_LABS_ALLOWED_HOSTS:-}
       # The access code from .env (a read-only pull token), so the app signs in to fetch lab images
@@ -29,6 +30,10 @@ services:
       # computer, like the licence key above. Empty: the app uses the sign-in in config.json below.
       - GHCR_TOKEN=${GHCR_TOKEN:-}
       - GHCR_USER=${GHCR_USER:-limanalhassan}
+      # This computer's id for logging in with an account: sha256("opsbench:" + the computer's own id),
+      # set by whatever starts OpsBench (docs/ACCOUNTS_DESIGN.md section 3.4). Empty: logging in is not
+      # possible on this computer and the app asks for a licence key, as before.
+      - OPSBENCH_MACHINE_ID=${OPSBENCH_MACHINE_ID:-}
     volumes:
       # The API creates and removes lab containers through your Docker engine.
       - /var/run/docker.sock:/var/run/docker.sock
@@ -37,6 +42,13 @@ services:
       # can pull images with the same token install.sh set up (read-only).
       - ${HOME}/.docker/config.json:/root/.docker/config.json:ro
     restart: unless-stopped
+    # The app's log keeps at most its newest 30 MB (three 10 MB files, the oldest dropped). Docker
+    # rotates it itself, with no schedule and no internet, so months of running never fill the disk (OPSB-21).
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   # Lab images. Pulled on first use; pre-pull with
   # `docker compose --profile images pull` to speed up the first lab start.
@@ -46,6 +58,11 @@ services:
 
   workspace-linux:
     image: ghcr.io/limanalhassan/devops-labs-workspace-linux:${DEVOPS_LABS_VERSION:-0}
+    profiles: [images]
+
+  # Linux Level 2 and 3: the separate "server" reached over SSH.
+  linux-node:
+    image: ghcr.io/limanalhassan/devops-labs-linux-node:${DEVOPS_LABS_VERSION:-0}
     profiles: [images]
 
   # Docker labs: a workspace with the Docker CLI and the lab's own engine. The engine runs
@@ -106,6 +123,15 @@ services:
 
   jenkins-agent:
     image: ghcr.io/limanalhassan/devops-labs-jenkins-agent:${DEVOPS_LABS_VERSION:-0}
+    profiles: [images]
+
+  # Jenkins Level 2: the lab's own Docker engine for Docker agents, and the cluster for Jenkins on Kubernetes.
+  docker-engine-jenkins:
+    image: ghcr.io/limanalhassan/devops-labs-docker-engine-jenkins:${DEVOPS_LABS_VERSION:-0}
+    profiles: [images]
+
+  k3s-jenkins:
+    image: ghcr.io/limanalhassan/devops-labs-k3s-jenkins:${DEVOPS_LABS_VERSION:-0}
     profiles: [images]
 
   # Prometheus and Grafana labs: the full monitoring stack with a workspace.

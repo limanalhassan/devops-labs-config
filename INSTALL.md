@@ -33,32 +33,29 @@ done safely, and tells you what it did:
 The OpsBench container restarts with the runtime by itself. After **Stop OpsBench** it stays stopped until
 you open OpsBench again.
 
-## The address: friendly name and port
+## The address: name and port
 
 OpsBench is published on this computer only (`127.0.0.1`), never on your network.
 
-- **Name.** The installer adds one line to the hosts file (`/etc/hosts`, or
-  `C:\Windows\System32\drivers\etc\hosts`), ending in `# OpsBench`, so a short friendly name works in
-  every browser, offline. This is the normal path, not a question: on a Mac or Linux you are asked for
-  your computer password once, only when the system needs it (nothing is asked when sudo already has
-  your password or you are root). The question comes from the system's own `sudo`, which reads the
-  password itself: the installer never sees it, keeps it or writes it anywhere, and Touch ID works if
-  you have set it up for `sudo`. On Windows one "allow changes" prompt appears unless PowerShell
-  already runs as administrator. When it cannot be done (the password not accepted three times, no
-  administrator rights, the prompt declined, no terminal), the install goes on and OpsBench uses
-  `http://opsbench.localhost` instead (and plain `http://localhost` when your Mac's default browser is
-  Safari or another WebKit browser, which do not open `.localhost` names), with the port after it
-  when the port is not 80. After a password or prompt that did not work the installer says "Carrying
-  on without the password. OpsBench works the same."; the address it really uses is in the closing
-  lines, and the reason is in the install log. `DEVOPS_LABS_FRIENDLY_NAME=skip` leaves the name out
-  without a word (unattended installs and tests).
+- **Name.** OpsBench opens at `http://opsbench.localhost`, with the port after it when the port is
+  not 80. Names ending in `.localhost` reach your own computer by themselves in Chrome, Edge and
+  Firefox, so the installer changes nothing on your computer for the name, and the name needs no
+  computer password and no administrator rights. Safari and the other browsers built on Apple's
+  WebKit do not open `.localhost` names: when one of them is your Mac's default browser, the installer
+  and the OpsBench app open `http://localhost` (with the port) instead. `http://localhost` with your
+  port works in every browser.
+- **An older install at `http://opsbench.teach`.** Older versions added the name `opsbench.teach` to
+  the hosts file (a line ending in `# OpsBench`). Upgrading leaves that line in place and OpsBench
+  keeps answering at that name, but only while the line is there: if you delete it, the next run of
+  the installer stops OpsBench answering at `opsbench.teach`. The OpsBench app and the installer's
+  closing lines move to `http://opsbench.localhost`. Removing OpsBench removes the line (see below).
 - **Port.** A new install tries port 80 first, so the address needs no port number. If something else
   uses port 80, or your container runtime does not allow it, it uses 8224, or the next free port after
   it. It never stops or changes whatever already uses port 80. An existing install keeps the port in its
   `.env` (for example 8090).
-- Always type the address with `http://` in front (for example `http://opsbench.localhost:8224`). The
-  friendly name does not end in a known internet ending, so without `http://` a browser may search for
-  it instead. The OpsBench app always opens the right address.
+- Always type the address with `http://` in front (for example `http://opsbench.localhost:8224`).
+  Without `http://` a browser may search for it instead. The OpsBench app always opens the right
+  address.
 
 ## Removing OpsBench
 
@@ -70,9 +67,11 @@ curl -fsSL https://raw.githubusercontent.com/limanalhassan/devops-labs-config/ma
 $env:DEVOPS_LABS_UNINSTALL = '1'; [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; irm https://raw.githubusercontent.com/limanalhassan/devops-labs-config/main/install.ps1 | iex
 ```
 
-It stops OpsBench, removes the OpsBench apps or shortcuts, the `# OpsBench` hosts line and the start at
-login it turned on (only what it turned on), and asks before deleting your progress. Docker Desktop or
-Rancher Desktop stays installed.
+It stops OpsBench, removes the OpsBench apps or shortcuts and the start at login it turned on (only
+what it turned on), and asks before deleting your progress. When an older version added the
+`# OpsBench` line to the hosts file, it removes that line too; that one step asks for your computer
+password (or shows one Windows "allow changes" prompt) when the system needs it, and you can skip
+it. Docker Desktop or Rancher Desktop stays installed.
 
 ## Already have an older version?
 
@@ -128,11 +127,12 @@ The rest of this file does by hand what the installer does. You do not need it i
 
 | Item | Looks like | Purpose |
 |---|---|---|
-| **License key** | `eyJjdXN0b21lciI6IkFjbWUi...` (one long base64 string) | Unlocks the API at runtime. Tied to your subscription period. |
+| **Invitation** | an email to your address with a temporary password | Your OpsBench account. You log in with that email address in the browser, then choose your own password. The account works on one computer. |
 | **Pull token** (PAT) | `github_pat_11A...` (one long string) | Lets your machine `docker pull` the private container images. |
 | **GHCR username** | `limanalhassan` | Paired with the pull token for `docker login`. |
+| **License key** (older, optional) | `eyJjdXN0b21lciI6IkFjbWUi...` (one long base64 string) | Sent before accounts existed. It still works until its own end date; you do not need one if you have an invitation. |
 
-Keep both strings in a password manager. Don't paste them in Slack, email replies, or screenshots.
+Keep the password and the token in a password manager. Don't paste them in Slack, email replies, or screenshots.
 
 ## Step 1: sign in to the image registry
 
@@ -164,11 +164,17 @@ curl -fsSL https://raw.githubusercontent.com/limanalhassan/devops-labs-config/ma
 cp .env.example .env
 ```
 
-Open `.env` in your editor. Paste the **license key** (the `eyJ...` string) after `DEVOPS_LABS_LICENSE_KEY=`:
+Open `.env` in your editor and add the port:
+
+```ini
+DEVOPS_LABS_PORT=8090
+```
+
+With an OpsBench account, that is all: you log in in the browser (step 5). If you use a **license
+key** instead (the `eyJ...` string), paste it after `DEVOPS_LABS_LICENSE_KEY=`:
 
 ```ini
 DEVOPS_LABS_LICENSE_KEY=eyJjdXN0b21lciI6...<the_full_string_no_quotes>
-DEVOPS_LABS_PORT=8090
 ```
 
 Two notes:
@@ -185,6 +191,33 @@ chmod 600 .env
 ```
 
 ## Step 4: pull and start
+
+An OpsBench account is tied to one computer, so OpsBench needs this computer's id each time it
+starts, in the variable `OPSBENCH_MACHINE_ID`. The installer and the OpsBench app set it for you; by
+hand, set it in the same terminal before `docker compose up -d`, every time. It is a one-way scramble
+(SHA-256) of the computer's own id, so the id itself never leaves the computer. Never put it in
+`.env`. With a license key instead of an account you can skip it.
+
+macOS:
+
+```bash
+export OPSBENCH_MACHINE_ID=$(printf 'opsbench:%s' "$(ioreg -rd1 -c IOPlatformExpertDevice | awk -F'"' '/IOPlatformUUID/{print $4}')" | shasum -a 256 | cut -d' ' -f1)
+```
+
+Linux:
+
+```bash
+export OPSBENCH_MACHINE_ID=$(printf 'opsbench:%s' "$(cat /etc/machine-id)" | sha256sum | cut -d' ' -f1)
+```
+
+Windows PowerShell:
+
+```powershell
+$raw = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid.Trim()
+$env:OPSBENCH_MACHINE_ID = -join ([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes("opsbench:$raw")) | ForEach-Object { $_.ToString('x2') })
+```
+
+Then:
 
 ```bash
 docker compose pull
@@ -207,13 +240,17 @@ Chrome, Edge and Firefox. Safari does not open `.localhost` names: in Safari use
 (the licence button at the bottom of the sidebar), paste the key and press **Activate**. No file editing
 and no restart. A key pasted in the app is used instead of the one in `.env`.
 
-## Step 5: confirm the license took effect
+## Step 5: log in, and confirm it took effect
+
+With an account, the page asks you to log in: use the email address your invitation was sent to and
+the temporary password in that email, then choose your own password. With a license key instead,
+press **Use a licence key instead** on that page (or put the key in `.env`, step 3).
 
 ```bash
 curl -s http://localhost:8090/api/license
 ```
 
-Expected shape:
+Before you log in, `kind` is `logged-out`. After you log in (or with a license key), the expected shape is:
 
 ```json
 {
@@ -230,7 +267,7 @@ If `kind` is something other than `licensed`, see Troubleshooting below.
 
 ## Updating
 
-The easy way: run the installer again. It keeps your key, port and progress.
+The easy way: run the installer again. It keeps your login (or your key), port and progress.
 
 A new PAT lands in your inbox roughly every 90 days. When it does, replace your Docker login by hand:
 
@@ -241,7 +278,8 @@ docker compose pull
 docker compose up -d
 ```
 
-That's it. Your license key keeps working across updates until its own expiry date.
+With an account, set `OPSBENCH_MACHINE_ID` first (step 4), or open OpsBench from its app afterwards.
+That's it. Your login, or your license key, keeps working across updates (a key until its own expiry date).
 
 ## Pinning a specific version
 
@@ -340,16 +378,38 @@ with Docker Engine, start Docker (`sudo systemctl start docker`) or restart the 
 Open OpsBench again: a cold start after an update can be slow. If it happens again, email
 support@opsbench.fun and attach `launcher.log` from the OpsBench folder.
 
-### The friendly name opens a search page, or nothing
+### The address opens a search page, or nothing
 
-Type the address with `http://` in front, or open OpsBench from your applications. If the name was
-removed from the hosts file, the OpsBench app falls back to `http://opsbench.localhost` (with your
-port) by itself; run the installer again to add the name back.
+Type the address with `http://` in front, or open OpsBench from your applications. In Safari, use
+`http://localhost` with your port: Safari does not open `.localhost` names.
+
+### `kind: logged-out`: not logged in yet
+
+Normal on a new install. Open OpsBench and log in with the email address your invitation was sent to.
+After `Your sign-in has run out`, log in again with your email and password.
+
+### `kind: no-computer-id`: OpsBench was started without this computer's id
+
+The page says "Start OpsBench from the OpsBench app". OpsBench was started some other way (for
+example `docker compose up -d` by hand), so it does not know which computer it is on. Open OpsBench
+from its app (the launcher, Start menu or Desktop) once; by hand, set `OPSBENCH_MACHINE_ID` first
+(step 4). If the installer or the app also said "This computer's id could not be read", email
+support@opsbench.fun with `launcher.log` or the install log.
+
+### `kind: on-another-computer`: your account is used on another computer
+
+An account works on one computer. The page offers **Move my account to this computer** (once); after that, email
+support@opsbench.fun to move it again.
+
+### `kind: activation-pending`: waiting for the internet
+
+You logged in while offline. Connect to the internet; the page carries on by itself.
 
 ### `kind: no-key`: no license key was read
 
-OpsBench has no free trial without a key; it shows a screen asking for one. Paste your key there and
-press **Activate**: that is all it needs. If you prefer the `.env` file:
+This version of OpsBench has no account login, or logging in is not possible here. It shows a screen
+asking for a key. Paste your key there and press **Activate**: that is all it needs. If you prefer the
+`.env` file:
 
 - Your `.env` is not in the OpsBench folder (`~/opsbench/`, where `compose.yaml` lives).
 - You set the key *after* the container started. Fix: `docker compose down && docker compose up -d`.
@@ -379,9 +439,10 @@ cd ~/opsbench && docker compose exec api rm /data/license.key
 
 ### The browser shows `unknown host name`
 
-OpsBench answers only at the friendly name the installer added (when it did), `opsbench.localhost`,
-`localhost` and `127.0.0.1` (with your port). If you reach it under another name (a name you added to
-your hosts file yourself, an SSH tunnel under another name), add that name to `.env` and restart:
+OpsBench answers only at `opsbench.localhost`, `localhost` and `127.0.0.1` (with your port), plus
+`opsbench.teach` on an older install that has it. If you reach it under another name (a name you
+added to your hosts file yourself, an SSH tunnel under another name), add that name to `.env` and
+restart:
 
 ```
 DEVOPS_LABS_ALLOWED_HOSTS=my-name.example
@@ -408,7 +469,9 @@ Pick a free port by editing `DEVOPS_LABS_PORT` in `.env`, then open OpsBench aga
 
 ### I need to move the install to a different machine
 
-The license key is not machine-bound. Copy `~/opsbench/` (its `compose.yaml`, `.env`, and Docker volumes) to the new machine and `docker compose up -d`. For the volumes, use `docker volume ls` + `docker volume export` or just let the new machine start from scratch; your progress currently lives in the local database inside the data volume.
+An OpsBench account is tied to one computer: install OpsBench on the new machine, log in there, and
+press **Move my account to this computer** (you can do this once; after that, email support@opsbench.fun). A
+license key is not machine-bound: copy `~/opsbench/` (its `compose.yaml`, `.env`, and Docker volumes) to the new machine and `docker compose up -d`. For the volumes, use `docker volume ls` + `docker volume export` or just let the new machine start from scratch; your progress currently lives in the local database inside the data volume.
 
 ## Support
 
