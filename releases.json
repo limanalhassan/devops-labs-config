@@ -2,6 +2,25 @@
   "about": "OpsBench release notes in plain words, newest first. The app reads this file to say what a new version brings (docs/UPDATES_DESIGN.md). Built by scripts/release_notes.py from the User-note trailers of each release's commits; versions from before those trailers have no entry.",
   "releases": [
     {
+      "version": "0.19.0",
+      "date": "2026-12-11",
+      "notes": {
+        "new": [
+          "Tutors see their students' progress online in \"My class\", updated by itself, no files to send.",
+          "Join your tutor's class with the class code from Settings; leave it any time.",
+          "Achievements shows your badges, streak and the days you were active."
+        ],
+        "improved": [
+          "Settings shows your role, and a red dot on Settings when your access is about to end.",
+          "Redo lesson and Reset course now carry over to your other computers."
+        ],
+        "fixed": [
+          "Resetting a course now reaches your tutor's board within seconds.",
+          "A runaway program in a lab can no longer freeze your computer."
+        ]
+      }
+    },
+    {
       "version": "0.18.0",
       "date": "2026-12-11",
       "notes": {
