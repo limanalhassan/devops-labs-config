@@ -2,6 +2,21 @@
   "about": "OpsBench release notes in plain words, newest first. The app reads this file to say what a new version brings (docs/UPDATES_DESIGN.md). Built by scripts/release_notes.py from the User-note trailers of each release's commits; versions from before those trailers have no entry.",
   "releases": [
     {
+      "version": "0.19.2",
+      "date": "2026-12-15",
+      "notes": {
+        "new": [],
+        "improved": [
+          "Settings has its own Update button when a new version of OpsBench is out."
+        ],
+        "fixed": [
+          "Argo CD, Jenkins, Kubernetes and Helm labs get more time to start on slower computers, and say what to do if they still do not start.",
+          "Update everything in Settings now fetches newer versions of labs you already have.",
+          "What's new shows the notes of the version you are on."
+        ]
+      }
+    },
+    {
       "version": "0.19.1",
       "date": "2026-12-15",
       "notes": {
